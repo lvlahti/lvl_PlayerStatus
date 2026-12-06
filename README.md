@@ -1,1 +1,63 @@
 # lvl_PlayerStatus
+
+Initial development version for Paper/Purpur 26.3, Java 25. Maven target uses the same Paper API coordinate as Minecraft_server_finder's operator bridge.
+
+## Build / install
+
+Run `mvn clean verify` with JDK 25, or download the JAR from the successful GitHub Actions Build PlayerStatus artifact. Copy `target/lvl_PlayerStatus.jar` to plugins/ and restart. SQLite is bundled; no database server needed. Data lives in plugins/lvl_PlayerStatus/stats.db. Keep the WAL/SHM files with the database or use SQLite's online backup API; stop the server before copying the DB alone.
+
+## Commands
+
+```
+/lvl_PlayerStatus help
+/lvl_PlayerStatus all Alex
+/lvl_PlayerStatus mobkill Alex
+/lvl_PlayerStatus mobkill Alex zombie week
+/lvl_PlayerStatus diamonds Alex
+/lvl_PlayerStatus treegrown Alex today
+/lvl_PlayerStatus cropharvest Alex wheat month
+/lvl_PlayerStatus playtime_ms Alex
+/lvl_PlayerStatus kd Alex
+```
+
+Metric and player lookup are case-insensitive; offline players who joined since installation are supported by UUID or last known name. Default period is lifetime since installation; today/week/month are UTC calendar day / trailing 7 / trailing 30 days. All metric keys are listed by help; each can be queried individually. `lvlplayerstatus.view` allows own stats; `lvlplayerstatus.others` defaults to OP. Console can query all.
+
+## Metric definitions
+
+- kill/death: raw PvP kills and deaths, killstreak: maximum consecutive credited kills, qualifiedkill: repeat-victim cooldown (in-memory, not cheat-proof), kd: kills divided by max(1,deaths).
+- mobkill: all non-player living entities with a player killer; spawnermobkill: tagged spawner/trial-spawner mobs; naturalmobkill means not tagged by this plugin (includes breeding, eggs and pre-install mobs).
+- mine: ore blocks broken; naturalore: ore blocks without known player placement; diamonds: unmarked diamond ore blocks broken; diamonddrops: actual diamond drops including Fortune and player-placed ore, excludes Silk Touch ore items.
+- blockbreak/blockplace: player event counts, material breakdown.
+- saplingplant: saplings placed; treegrown: structure growth credited to the stored planter, one tree per event, origin preferred for mixed-owner saplings. Natural growth works with offline planters.
+- cropplant: player crop placement; cropharvest: mature ageable crop blocks, unmarked melons/pumpkins, manually broken column plants and right-click harvest events; cropdrops: item drops from these crop events, including seeds, not just edible yield.
+- fishcatch: successful fishing item catches, fishingloot: non-fish catches, fishingtreasure: approximate vanilla treasure classification.
+- breed/tame: credited to player breeder/owner; craft: item count via CRAFT_ITEM statistic event; smelt: items extracted manually from furnaces (not necessarily the person who started smelting).
+- walk_cm/sprint_cm/crouch_cm/swim_cm/fly_cm/elytra_cm/boat_cm/ride_cm: deltas of native statistics; ride includes horse/pig/minecart.
+- playtime_ms/active_ms/afk_ms: sampled wall-clock milliseconds (AFK estimated from sampled motion/rotation and interactions); joins/worldentry; longest_session_ms: max observed session duration.
+- Metric breakdown is stored as metric:detail (e.g. mobkill:zombie). World entries use world UUID.
+
+By default survival-only restricts activity counters, not connection time/world entries. disabled-metrics excludes both total and detail for a named metric. No historical import, GUI, rewards, leaderboards, MariaDB or automatic-farm ownership in this version.
+
+## Performance / limitations
+
+Listeners update in-memory daily aggregate counters; one worker performs transactional SQLite batch upserts with WAL. No SQL per block event, no continuous world scan, no per-tick movement listener. Movement sampled at configurable intervals. Queries flush pending batches then read on the same worker, with bounded outstanding queries; clean shutdown drains the worker. Hard crashes may lose recent unflushed counts; persistent disk failure retains batches in RAM. Date rollover during a sample can attribute seconds to the end day.
+
+Provenance is stored in sparse chunk persistent data. This does not distinguish ore or fruit placed before installation, commands/WorldEdit, all indirect block changes, or plugin bypasses. Tree growth, piston/physics interactions, crafting variants and automatic farms need integration tests on the actual server. No guarantee against deliberate stat farming. Mixed-owner trees receive one credit by policy.
+
+## Bridge contract (protocol 1)
+
+The existing Minecraft_server_finder operator bridge uses optional plugin reflection (see TimeLimitAccess.java). This project exposes a read-only public Java method:
+
+```java
+CompletableFuture<String> finderPlayerStatus(String requestJson)
+```
+
+Request: {"player":"Alex","metric":"mobkill","detail":"zombie","period":"week"}
+
+Response example: {"protocol":1,"serverId":"local","period":"week","from":"2026-11-30","to":"2026-12-06","found":true,"uuid":"00000000-0000-0000-0000-000000000001","name":"Alex","stats":{"mobkill:zombie":42}}
+
+Omit detail to get total and breakdown, use metric all for every counter. Unknown player returns found=false; invalid requests and busy/database errors complete exceptionally. Do not block the Bukkit server thread awaiting this future. Future Bridge adapter should resolve plugin on server thread, call the method and await with timeout on an authenticated HTTP worker. Keep the existing SSH/loopback and authorization model. This version opens no network port and does not modify the Finder repository. No HTTP endpoint exists yet.
+
+## Status
+
+Initial implementation; CI compiles and runs the database persistence test. Live server compatibility, performance and event semantics require verification before production deployment.

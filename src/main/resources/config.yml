@@ -1,0 +1,9 @@
+# UTC daily buckets, per-server SQLite database.
+server-id: local
+flush-seconds: 10
+sample-seconds: 5
+afk-seconds: 120
+pvp-repeat-seconds: 300
+survival-only: true
+disabled-metrics: []
+# Example: [blockbreak, blockplace]
