@@ -55,7 +55,7 @@ final class PanelQueries {
                 before, beforeId, search, sort);
     }
 
-    private static String string(JsonObject input, String key, String fallback, int limit) {
+    static String string(JsonObject input, String key, String fallback, int limit) {
         if (!input.has(key)) return fallback;
         var value = input.get(key);
         if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) throw new IllegalArgumentException("Invalid panel field");
@@ -79,18 +79,160 @@ final class PanelQueries {
         return Math.toIntExact(longValue(input, key, fallback));
     }
 
-    private static String placeholders(Set<String> values) {
+    static String placeholders(Set<String> values) {
         return String.join(",", Collections.nCopies(values.size(), "?"));
     }
 
-    private static void bind(PreparedStatement statement, int start, Set<String> values) throws SQLException {
+    static void bind(PreparedStatement statement, int start, Set<String> values) throws SQLException {
         for (String value : values) statement.setString(start++, value);
+    }
+
+    private static final Set<String> ORES = Set.of("diamond", "iron", "gold", "copper", "emerald",
+            "coal", "redstone", "lapis", "nether_quartz", "ancient_debris");
+
+    static int days(JsonObject input, String field) {
+        long value = longValue(input, field, 0);
+        if (value < 1 || value > 36500) throw new IllegalArgumentException("Invalid day count");
+        return (int) value;
+    }
+
+    private static Set<String> strings(JsonObject input, String field, int max) {
+        var list = input.get(field);
+        if (list == null || !list.isJsonArray() || list.getAsJsonArray().size() > max) {
+            throw new IllegalArgumentException("Invalid selection");
+        }
+        var result = new LinkedHashSet<String>();
+        for (var entry : list.getAsJsonArray()) {
+            if (!entry.isJsonPrimitive() || !entry.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException("Invalid selection");
+            }
+            result.add(entry.getAsString());
+        }
+        return result;
+    }
+
+    static Set<String> players(JsonObject input, boolean allowEmpty) {
+        var ids = strings(input, "players", 40);
+        if (!allowEmpty && ids.isEmpty()) throw new IllegalArgumentException("Select at least one player");
+        for (String id : ids) {
+            if (id.length() != 36 || !UUID.fromString(id).toString().equals(id)) {
+                throw new IllegalArgumentException("Invalid player UUID");
+            }
+        }
+        return ids;
+    }
+
+    static Comparison comparison(JsonObject input, LocalDate from, LocalDate to, Set<String> disabled) {
+        var metrics = new LinkedHashSet<>(strings(input, "metrics", 16));
+        for (String key : metrics) {
+            if (key.startsWith("ore/") && ORES.contains(key.substring(4))) continue;
+            if (!key.matches("[a-z0-9_]+(?::[a-z0-9_.:-]{1,64})?") || !Metrics.KEYS.contains(base(key))) {
+                throw new IllegalArgumentException("Invalid comparison metric");
+            }
+        }
+        return new Comparison(players(input, true), metrics, from, to, Set.copyOf(disabled));
+    }
+
+    private static String base(String key) {
+        if (key.startsWith("ore/")) return "mine";
+        int detail = key.indexOf(':');
+        return detail < 0 ? key : key.substring(0, detail);
+    }
+
+    private static List<String> sources(String key) {
+        if (key.equals("kd")) return List.of("kill", "death");
+        if (key.equals("accuracy")) return List.of("arrowshot", "arrowhit");
+        if (!key.startsWith("ore/")) return List.of(key);
+        String ore = key.substring(4);
+        return switch (ore) {
+            case "ancient_debris" -> List.of("mine:ancient_debris");
+            case "nether_quartz" -> List.of("mine:nether_quartz_ore");
+            case "gold" -> List.of("mine:gold_ore", "mine:deepslate_gold_ore", "mine:nether_gold_ore");
+            default -> List.of("mine:" + ore + "_ore", "mine:deepslate_" + ore + "_ore");
+        };
+    }
+
+    private static long value(JsonObject values, String name) {
+        return values.has(name) ? values.get(name).getAsLong() : 0L;
+    }
+
+    record Comparison(Set<String> players, Set<String> metrics, LocalDate from, LocalDate to, Set<String> disabled) {
+        JsonObject read(Connection db) throws SQLException {
+            var results = new JsonObject();
+            var response = new JsonObject();
+            response.add("values", results);
+            if (players.isEmpty()) return response;
+            var raw = new java.util.HashMap<String, JsonObject>();
+            try (var query = db.prepareStatement("SELECT uuid FROM players WHERE uuid IN (" + placeholders(players) + ")")) {
+                bind(query, 1, players);
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) raw.put(rows.getString(1), new JsonObject());
+                }
+            }
+            var selected = new LinkedHashSet<String>();
+            for (String metric : metrics) {
+                if (!disabled.contains(base(metric))) sources(metric).stream()
+                        .filter(key -> !disabled.contains(base(key))).forEach(selected::add);
+            }
+            var unique = new LinkedHashSet<>(selected);
+            unique.retainAll(UNIQUE);
+            selected.removeAll(unique);
+            if (!selected.isEmpty()) {
+                aggregate(db, raw, selected, "metric",
+                        "CASE WHEN metric='minheight' THEN MIN(value) WHEN metric IN ('" + String.join("','", MAX)
+                                + "') THEN MAX(value) ELSE SUM(value) END", "");
+            }
+            if (!unique.isEmpty()) {
+                aggregate(db, raw, unique, "substr(metric,2,instr(metric,':')-2)",
+                        "COUNT(DISTINCT metric)", " AND metric GLOB '@*:*'");
+            }
+            for (var player : raw.entrySet()) {
+                var values = new JsonObject();
+                results.add(player.getKey(), values);
+                for (String key : metrics) {
+                    var sources = sources(key);
+                    if (disabled.contains(base(key)) || sources.stream().anyMatch(source -> disabled.contains(base(source)))) continue;
+                    var counters = player.getValue();
+                    if (key.equals("kd")) {
+                        values.addProperty(key, value(counters, "kill") / (double) Math.max(1, value(counters, "death")));
+                    } else if (key.equals("accuracy")) {
+                        long shots = value(counters, "arrowshot");
+                        if (shots > 0) values.addProperty(key, 100.0 * value(counters, "arrowhit") / shots);
+                    } else if (key.startsWith("ore/")) {
+                        values.addProperty(key, sources.stream().mapToLong(source -> value(counters, source)).sum());
+                    } else if (counters.has(key)) {
+                        values.add(key, counters.get(key));
+                    } else if (!PROVIDER.contains(base(key)) && !EXTREMA.contains(key)) {
+                        values.addProperty(key, 0);
+                    }
+                }
+            }
+            return response;
+        }
+
+        private void aggregate(Connection db, java.util.Map<String, JsonObject> raw, Set<String> keys,
+                               String group, String aggregate, String condition) throws SQLException {
+            try (var query = db.prepareStatement("SELECT uuid," + group + "," + aggregate + " FROM stats WHERE day BETWEEN ? AND ?"
+                    + " AND uuid IN (" + placeholders(players) + ")" + condition
+                    + " AND " + group + " IN (" + placeholders(keys) + ") GROUP BY 1,2")) {
+                query.setString(1, from.toString());
+                query.setString(2, to.toString());
+                bind(query, 3, players);
+                bind(query, 3 + players.size(), keys);
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) {
+                        var values = raw.get(rows.getString(1));
+                        if (values != null) values.addProperty(rows.getString(2), rows.getLong(3));
+                    }
+                }
+            }
+        }
     }
 
     record Request(String player, String action, String metric, Set<String> metrics, LocalDate from, LocalDate to,
                    Set<String> disabled, int limit, int offset, long before, long beforeId, String search, String sort) {
 
-        JsonObject read(Connection db, long now, int retentionDays) throws SQLException {
+        JsonObject read(Connection db, long now) throws SQLException {
             var result = new JsonObject();
             result.addProperty("asOf", now);
             boolean byId = player.length() == 36;
@@ -119,7 +261,7 @@ final class PanelQueries {
                         }
                         case "details" -> details(db, uuid, result);
                         case "series" -> series(db, uuid, result);
-                        case "audit" -> audit(db, uuid, now, retentionDays, result);
+                        case "audit" -> audit(db, uuid, result);
                         default -> throw new IllegalStateException("Unknown view");
                     }
                 }
@@ -128,54 +270,8 @@ final class PanelQueries {
         }
 
         private JsonObject summary(Connection db, String uuid) throws SQLException {
-            var values = new JsonObject();
-            var selected = new LinkedHashSet<>(metrics);
-            if (selected.remove("kd")) selected.addAll(List.of("kill", "death"));
-            if (selected.remove("accuracy")) selected.addAll(List.of("arrowshot", "arrowhit"));
-            selected.removeAll(disabled);
-            var unique = new LinkedHashSet<>(selected);
-            unique.retainAll(UNIQUE);
-            selected.removeAll(UNIQUE);
-            if (!selected.isEmpty()) {
-                String aggregate = "CASE WHEN metric='minheight' THEN MIN(value) WHEN metric IN ("
-                        + "'" + String.join("','", MAX) + "') THEN MAX(value) ELSE SUM(value) END";
-                try (var query = db.prepareStatement("SELECT metric," + aggregate + " FROM stats"
-                        + " WHERE uuid=? AND day BETWEEN ? AND ? AND metric IN (" + placeholders(selected) + ") GROUP BY metric")) {
-                    period(query, uuid);
-                    bind(query, 4, selected);
-                    try (var rows = query.executeQuery()) {
-                        while (rows.next()) values.addProperty(rows.getString(1), rows.getLong(2));
-                    }
-                }
-            }
-            if (!unique.isEmpty()) {
-                try (var query = db.prepareStatement("SELECT substr(metric,2,instr(metric,':')-2) AS base, COUNT(DISTINCT metric)"
-                        + " FROM stats WHERE uuid=? AND day BETWEEN ? AND ? AND metric GLOB '@*:*'"
-                        + " AND substr(metric,2,instr(metric,':')-2) IN (" + placeholders(unique) + ") GROUP BY base")) {
-                    period(query, uuid);
-                    bind(query, 4, unique);
-                    try (var rows = query.executeQuery()) {
-                        while (rows.next()) values.addProperty(rows.getString(1), rows.getLong(2));
-                    }
-                }
-            }
-            for (String key : metrics) {
-                if (!values.has(key) && !disabled.contains(key) && !PROVIDER.contains(key)
-                        && !EXTREMA.contains(key) && !Set.of("kd", "accuracy").contains(key)) values.addProperty(key, 0);
-            }
-            if (metrics.contains("kd") && !disabled.contains("kd") && !disabled.contains("kill") && !disabled.contains("death")) {
-                values.addProperty("kd", value(values, "kill") / (double) Math.max(1, value(values, "death")));
-            }
-            if (metrics.contains("accuracy") && !disabled.contains("accuracy") && !disabled.contains("arrowshot")
-                    && !disabled.contains("arrowhit") && value(values, "arrowshot") > 0) {
-                values.addProperty("accuracy", 100.0 * value(values, "arrowhit") / value(values, "arrowshot"));
-            }
-            values.keySet().retainAll(metrics);
-            return values;
-        }
-
-        private static long value(JsonObject values, String name) {
-            return values.has(name) ? values.get(name).getAsLong() : 0L;
+            return new Comparison(Set.of(uuid), metrics, from, to, disabled).read(db)
+                    .getAsJsonObject("values").getAsJsonObject(uuid);
         }
 
         private JsonObject ores(Connection db, String uuid) throws SQLException {
@@ -266,14 +362,14 @@ final class PanelQueries {
             ordered.forEach(rows::add);
         }
 
-        private void audit(Connection db, String uuid, long now, int retentionDays, JsonObject result) throws SQLException {
+        private void audit(Connection db, String uuid, JsonObject result) throws SQLException {
             var events = new JsonArray();
             result.add("events", events);
             if (metrics.isEmpty()) {
                 result.addProperty("disabled", true);
                 return;
             }
-            long since = Math.max(from.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli(), now - retentionDays * 86400000L);
+            long since = from.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli();
             long until = to.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli();
             boolean oldest = sort.equals("oldest");
             try (var query = db.prepareStatement("SELECT id,time,metric,world,world_name,x,y,z,detail FROM audit"

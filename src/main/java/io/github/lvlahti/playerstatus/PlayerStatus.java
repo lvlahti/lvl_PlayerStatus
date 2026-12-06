@@ -26,9 +26,9 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
         auditMetrics=getConfig().getBoolean("audit.enabled",true)?Metrics.AUDIT:Set.of();
         try {
             java.nio.file.Files.createDirectories(getDataFolder().toPath());
-            store=new StatsStore(getDataFolder().toPath().resolve("stats.db"),Math.max(1,getConfig().getInt("flush-seconds",10)),getLogger(),Clock.systemUTC());
+            store=new StatsStore(getDataFolder().toPath().resolve("stats.db"),Math.max(1,getConfig().getInt("flush-seconds",10)),getLogger(),Clock.systemUTC(),
+                    getConfig().getInt("audit.cleanup-interval-days",1),getConfig().getInt("audit.retention-days",30));
         } catch(Exception e) {getLogger().log(java.util.logging.Level.SEVERE,"Unable to initialize stats database",e);getServer().getPluginManager().disablePlugin(this);return;}
-        store.retentionDays(getConfig().getInt("audit.retention-days",30));
         activity=new Activity(this);
         getServer().getPluginManager().registerEvents(activity,this);
         advanced=new AdvancedActivity(this);
@@ -117,14 +117,28 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
         try {
             if (request == null || request.length() > 4096) throw new IllegalArgumentException("Invalid request");
             var json = JsonParser.parseString(request).getAsJsonObject();
-            if ("capabilities".equals(json.get("action").getAsString())) {
+            String action = PanelQueries.string(json, "action", "", 16);
+            if ("capabilities".equals(action)) {
                 var result = panelHeader();
                 result.add("metrics", gson.toJsonTree(Metrics.KEYS));
                 result.add("auditMetrics", gson.toJsonTree(auditMetrics));
+                result.addProperty("comparison", true);
+                result.addProperty("auditManagement", true);
                 return CompletableFuture.completedFuture(gson.toJson(result));
             }
+            var management = switch (action) {
+                case "audit-policy" -> store.auditPolicy(null, null);
+                case "audit-config" -> store.auditPolicy(PanelQueries.days(json, "intervalDays"), PanelQueries.days(json, "retentionDays"));
+                case "audit-delete" -> store.cleanupAudit(null, PanelQueries.players(json, false));
+                case "audit-prune" -> store.cleanupAudit(PanelQueries.days(json, "keepDays"), Set.of());
+                default -> null;
+            };
+            if (management != null) return management.thenApply(this::panelPayload);
             String period = json.get("period").getAsString();
             Range dates = range(period);
+            if (action.equals("compare")) {
+                return store.compare(PanelQueries.comparison(json, dates.from(), dates.to(), disabled)).thenApply(this::panelPayload);
+            }
             return store.panelQuery(PanelQueries.request(json, dates.from(), dates.to(), disabled, auditMetrics))
                     .thenApply(data -> {
                         var result = panelHeader();
@@ -142,6 +156,12 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
     /** Report the sampled AFK state on the server thread. */
     public Boolean finderPlayerStatusAfk(UUID id) {
         return Bukkit.isPrimaryThread() && activity != null ? activity.isAfk(id) : null;
+    }
+
+    private String panelPayload(JsonObject data) {
+        var result = panelHeader();
+        data.entrySet().forEach(entry -> result.add(entry.getKey(), entry.getValue()));
+        return gson.toJson(result);
     }
 
     private JsonObject panelHeader() {

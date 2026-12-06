@@ -71,6 +71,69 @@ final class PanelQueriesTest {
         }
     }
 
+    @Test
+    void comparesOreVariantsAndBreakdownsAcrossPlayers() throws Exception {
+        UUID alex = UUID.randomUUID(), sam = UUID.randomUUID(), untracked = UUID.randomUUID();
+        try (var store = store()) {
+            store.identify(alex, "Alex");
+            store.identify(sam, "Sam");
+            store.add(alex, "mine:iron_ore", 3);
+            store.add(alex, "mine:deepslate_iron_ore", 4);
+            store.add(sam, "mine:deepslate_iron_ore", 12);
+            store.add(sam, "blockplace:stone", 5);
+            store.add(sam, "minheight", -32);
+            store.add(alex, "@chunkvisited:world:0:1", 1);
+            var input = JsonParser.parseString("""
+                    {"players":["%s","%s","%s"],"metrics":["ore/iron","blockplace:stone","minheight","chunkvisited","moneyearned","kill"]}
+                    """.formatted(alex, sam, untracked)).getAsJsonObject();
+            var data = store.compare(PanelQueries.comparison(input, DATE, DATE, Set.of("kill"))).get().getAsJsonObject("values");
+            var first = data.getAsJsonObject(alex.toString());
+            var second = data.getAsJsonObject(sam.toString());
+            assertEquals(7, first.get("ore/iron").getAsInt());
+            assertEquals(12, second.get("ore/iron").getAsInt());
+            assertEquals(0, first.get("blockplace:stone").getAsInt());
+            assertEquals(5, second.get("blockplace:stone").getAsInt());
+            assertEquals(-32, second.get("minheight").getAsInt());
+            assertEquals(1, first.get("chunkvisited").getAsInt());
+            assertFalse(first.has("kill"));
+            assertFalse(first.has("moneyearned"));
+            assertFalse(data.has(untracked.toString()));
+        }
+    }
+
+    @Test
+    void persistsCleanupScheduleAndDeletesOnlyRequestedHistory() throws Exception {
+        UUID alex = UUID.randomUUID(), sam = UUID.randomUUID();
+        var path = temp.resolve("cleanup.db");
+        var clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        try (var store = new StatsStore(path, 60, Logger.getAnonymousLogger(), clock)) {
+            store.auditPolicy(90, 30).get();
+            store.identify(alex, "Alex");
+            store.identify(sam, "Sam");
+            store.add(alex, "tntplace", 2);
+            for (UUID id : Set.of(alex, sam)) {
+                store.audit(new StatsStore.Audit(id, NOW.toEpochMilli(), "tntplace", "world", "world", 0, 0, 0, ""));
+                store.audit(new StatsStore.Audit(id, NOW.minusSeconds(31L * 86400).toEpochMilli(),
+                        "tntplace", "world", "world", 1, 0, 0, ""));
+            }
+            assertEquals(2, store.cleanupAudit(null, Set.of(alex.toString())).get().get("deleted").getAsInt());
+            assertEquals(2, store.queryAudit("Sam", "tntplace", 10, Long.MAX_VALUE).get().events().size());
+            assertEquals(2, store.query("Alex", DATE, DATE).get().values().get("tntplace"));
+        }
+        try (var store = new StatsStore(path, 60, Logger.getAnonymousLogger(), clock)) {
+            var policy = store.auditPolicy(null, null).get();
+            assertEquals(90, policy.get("intervalDays").getAsInt());
+            assertEquals(NOW.toEpochMilli(), policy.get("lastCleanup").getAsLong());
+            assertEquals(1, store.cleanupAudit(30, Set.of()).get().get("deleted").getAsInt());
+            assertEquals(1, store.queryAudit("Sam", "tntplace", 10, Long.MAX_VALUE).get().events().size());
+        }
+        var futureClock = Clock.offset(clock, java.time.Duration.ofDays(90));
+        try (var store = new StatsStore(path, 60, Logger.getAnonymousLogger(), futureClock)) {
+            assertTrue(store.queryAudit("Sam", "tntplace", 10, Long.MAX_VALUE).get().events().isEmpty());
+            assertEquals(2, store.query("Alex", DATE, DATE).get().values().get("tntplace"));
+        }
+    }
+
     private StatsStore store() throws Exception {
         return new StatsStore(temp.resolve("stats.db"), 30, Logger.getAnonymousLogger(), Clock.fixed(NOW, ZoneOffset.UTC));
     }

@@ -11,4 +11,6 @@ disabled-metrics: []
 # Location history is separate from lifetime counters; only operators may read in-game.
 audit:
   enabled: true
+  # Starting policy for a new database. Saved Operator Panel settings take precedence.
   retention-days: 30
+  cleanup-interval-days: 1

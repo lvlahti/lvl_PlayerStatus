@@ -15,9 +15,10 @@ final class StatsStore implements AutoCloseable {
     record Audit(UUID player,long time,String metric,String world,String worldName,int x,int y,int z,String detail) {}
     private List<Audit> audit = new ArrayList<>();
     private long droppedAudit;
-    private long lastPruneDay=Long.MIN_VALUE;
-    private int retentionDays=30;
-    void retentionDays(int days){retentionDays=Math.max(1,days);}
+    private static final long DAY_MS = 86_400_000L;
+    private long lastCleanup;
+    private int retentionDays;
+    private int cleanupIntervalDays;
     void audit(Audit entry){ synchronized(lock){if(closed)return;if(audit.size()>=20000){droppedAudit++;return;}audit.add(entry);} }
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
     private final Semaphore queries = new Semaphore(32);
@@ -30,6 +31,10 @@ final class StatsStore implements AutoCloseable {
     private boolean closed;
 
     StatsStore(Path path, int seconds, Logger log, Clock clock) throws Exception {
+        this(path, seconds, log, clock, 1, 30);
+    }
+
+    StatsStore(Path path, int seconds, Logger log, Clock clock, int interval, int retention) throws Exception {
         this.log = log; this.clock = clock;
         Class.forName("org.sqlite.JDBC");
         db = DriverManager.getConnection("jdbc:sqlite:" + path.toAbsolutePath());
@@ -44,7 +49,19 @@ final class StatsStore implements AutoCloseable {
             s.execute("CREATE INDEX IF NOT EXISTS audit_player_metric ON audit(uuid,metric,time DESC,id DESC)");
             s.execute("CREATE INDEX IF NOT EXISTS audit_player_time ON audit(uuid,time DESC,id DESC)");
             s.execute("CREATE INDEX IF NOT EXISTS audit_time ON audit(time)");
-            s.execute("PRAGMA user_version=2");
+            s.execute("CREATE TABLE IF NOT EXISTS audit_policy(id INTEGER PRIMARY KEY CHECK(id=1),interval_days INTEGER NOT NULL,retention_days INTEGER NOT NULL,last_cleanup INTEGER NOT NULL)");
+            s.execute("PRAGMA user_version=3");
+        }
+        try (var insert = db.prepareStatement("INSERT OR IGNORE INTO audit_policy VALUES(1,?,?,0)")) {
+            insert.setInt(1, Math.clamp(interval, 1, 36500));
+            insert.setInt(2, Math.clamp(retention, 1, 36500));
+            insert.executeUpdate();
+        }
+        try (var query = db.createStatement(); var row = query.executeQuery("SELECT interval_days,retention_days,last_cleanup FROM audit_policy WHERE id=1")) {
+            if (!row.next()) throw new SQLException("Missing audit policy");
+            cleanupIntervalDays = row.getInt(1);
+            retentionDays = row.getInt(2);
+            lastCleanup = row.getLong(3);
         }
         worker.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         worker.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
@@ -68,7 +85,8 @@ final class StatsStore implements AutoCloseable {
         Map<Key,Long> batch; Map<UUID,Identity> ids; List<Audit> events; long lost;
         synchronized(lock) { batch=pending; pending=new HashMap<>(); ids=names; names=new HashMap<>(); events=audit; audit=new ArrayList<>(); lost=droppedAudit; droppedAudit=0; }
         if(lost>0)log.warning("Audit buffer full; dropped "+lost+" location records (counters retained)");
-        long day=LocalDate.now(clock).toEpochDay(); boolean prune=day!=lastPruneDay;
+        long now = clock.millis();
+        boolean prune = lastCleanup == 0 || now - lastCleanup >= cleanupIntervalDays * DAY_MS;
         if (batch.isEmpty() && ids.isEmpty() && events.isEmpty() && !prune) return;
         try {
             db.setAutoCommit(false);
@@ -90,10 +108,15 @@ final class StatsStore implements AutoCloseable {
                     }
                     q.executeBatch();
                 }
-                if(prune)try(PreparedStatement q=db.prepareStatement("DELETE FROM audit WHERE time<?")){
-                    q.setLong(1,clock.millis()-retentionDays*86400000L);q.executeUpdate();
+                if (prune) {
+                    pruneAudit(now, retentionDays);
+                    try (var update = db.prepareStatement("UPDATE audit_policy SET last_cleanup=? WHERE id=1")) {
+                        update.setLong(1, now);
+                        update.executeUpdate();
+                    }
                 }
-                db.commit(); if(prune)lastPruneDay=day;
+                db.commit();
+                if (prune) lastCleanup = now;
             }
         } catch(SQLException e) {
             try { db.rollback(); } catch(SQLException rollback) { e.addSuppressed(rollback); }
@@ -111,7 +134,55 @@ final class StatsStore implements AutoCloseable {
     }
 
     CompletableFuture<com.google.gson.JsonObject> panelQuery(PanelQueries.Request request) {
-        return readOnWorker(() -> request.read(db, clock.millis(), retentionDays));
+        return readOnWorker(() -> request.read(db, clock.millis()));
+    }
+
+    CompletableFuture<com.google.gson.JsonObject> compare(PanelQueries.Comparison request) {
+        return readOnWorker(() -> request.read(db));
+    }
+
+    CompletableFuture<com.google.gson.JsonObject> auditPolicy(Integer interval, Integer retention) {
+        return readOnWorker(() -> {
+            if (interval != null && retention != null) {
+                try (var update = db.prepareStatement("UPDATE audit_policy SET interval_days=?,retention_days=? WHERE id=1")) {
+                    update.setInt(1, interval);
+                    update.setInt(2, retention);
+                    update.executeUpdate();
+                }
+                cleanupIntervalDays = interval;
+                retentionDays = retention;
+            }
+            var result = new com.google.gson.JsonObject();
+            result.addProperty("intervalDays", cleanupIntervalDays);
+            result.addProperty("retentionDays", retentionDays);
+            if (lastCleanup != 0) result.addProperty("lastCleanup", lastCleanup);
+            return result;
+        });
+    }
+
+    CompletableFuture<com.google.gson.JsonObject> cleanupAudit(Integer keepDays, Set<String> players) {
+        return readOnWorker(() -> {
+            int deleted;
+            if (keepDays != null) {
+                deleted = pruneAudit(clock.millis(), keepDays);
+            } else {
+                if (players.isEmpty()) throw new IllegalArgumentException("Select at least one player");
+                try (var query = db.prepareStatement("DELETE FROM audit WHERE uuid IN (" + PanelQueries.placeholders(players) + ")")) {
+                    PanelQueries.bind(query, 1, players);
+                    deleted = query.executeUpdate();
+                }
+            }
+            var result = new com.google.gson.JsonObject();
+            result.addProperty("deleted", deleted);
+            return result;
+        });
+    }
+
+    private int pruneAudit(long now, int keepDays) throws SQLException {
+        try (var query = db.prepareStatement("DELETE FROM audit WHERE time<?")) {
+            query.setLong(1, now - keepDays * DAY_MS);
+            return query.executeUpdate();
+        }
     }
 
     private <T> CompletableFuture<T> readOnWorker(Callable<T> read) {
@@ -142,8 +213,8 @@ final class StatsStore implements AutoCloseable {
                         var identity=read(player,LocalDate.of(1970,1,1),LocalDate.of(1970,1,1));
                         if(identity==null){result.complete(null);return;}
                         List<Audit> rows=new ArrayList<>();
-                        try(var q=db.prepareStatement("SELECT time,metric,world,world_name,x,y,z,detail FROM audit WHERE uuid=? AND metric=? AND time<? AND time>=? ORDER BY time DESC,id DESC LIMIT ?")){
-                            q.setString(1,identity.uuid().toString());q.setString(2,metric);q.setLong(3,before);q.setLong(4,clock.millis()-retentionDays*86400000L);q.setInt(5,limit);
+                        try(var q=db.prepareStatement("SELECT time,metric,world,world_name,x,y,z,detail FROM audit WHERE uuid=? AND metric=? AND time<? ORDER BY time DESC,id DESC LIMIT ?")){
+                            q.setString(1,identity.uuid().toString());q.setString(2,metric);q.setLong(3,before);q.setInt(4,limit);
                             try(var rs=q.executeQuery()){while(rs.next())rows.add(new Audit(identity.uuid(),rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getInt(5),rs.getInt(6),rs.getInt(7),rs.getString(8)));}
                         }
                         result.complete(new AuditPage(identity.uuid(),identity.name(),List.copyOf(rows)));
