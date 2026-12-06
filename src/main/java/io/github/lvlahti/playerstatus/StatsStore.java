@@ -42,6 +42,7 @@ final class StatsStore implements AutoCloseable {
             s.execute("CREATE TABLE IF NOT EXISTS stats(uuid TEXT NOT NULL,day TEXT NOT NULL,metric TEXT NOT NULL,value INTEGER NOT NULL,PRIMARY KEY(uuid,day,metric)) WITHOUT ROWID");
             s.execute("CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,uuid TEXT NOT NULL,time INTEGER NOT NULL,metric TEXT NOT NULL,world TEXT NOT NULL,world_name TEXT NOT NULL,x INTEGER NOT NULL,y INTEGER NOT NULL,z INTEGER NOT NULL,detail TEXT NOT NULL)");
             s.execute("CREATE INDEX IF NOT EXISTS audit_player_metric ON audit(uuid,metric,time DESC,id DESC)");
+            s.execute("CREATE INDEX IF NOT EXISTS audit_player_time ON audit(uuid,time DESC,id DESC)");
             s.execute("CREATE INDEX IF NOT EXISTS audit_time ON audit(time)");
             s.execute("PRAGMA user_version=2");
         }
@@ -106,13 +107,21 @@ final class StatsStore implements AutoCloseable {
         } finally { db.setAutoCommit(true); }
     }
     CompletableFuture<Snapshot> query(String player, LocalDate from, LocalDate to) {
+        return readOnWorker(() -> read(player, from, to));
+    }
+
+    CompletableFuture<com.google.gson.JsonObject> panelQuery(PanelQueries.Request request) {
+        return readOnWorker(() -> request.read(db, clock.millis(), retentionDays));
+    }
+
+    private <T> CompletableFuture<T> readOnWorker(Callable<T> read) {
         if (!queries.tryAcquire()) return CompletableFuture.failedFuture(new IllegalStateException("Stats query queue full"));
-        var future=new CompletableFuture<Snapshot>();
+        var future=new CompletableFuture<T>();
         try {
             synchronized(lock) {
                 if(closed) throw new RejectedExecutionException("Closed");
                 worker.execute(()->{
-                    try { flush(); future.complete(read(player,from,to)); }
+                    try { flush(); future.complete(read.call()); }
                     catch(Exception e) { future.completeExceptionally(e); }
                     finally { queries.release(); }
                 });

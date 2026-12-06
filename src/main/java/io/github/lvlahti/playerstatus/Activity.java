@@ -53,6 +53,10 @@ final class Activity implements Listener {
         plugin.add(p.getUniqueId(),"worldentry:"+p.getWorld().getUID(),1);
     }
     private void touch(Player p){Session s=sessions.get(p.getUniqueId());if(s!=null)s.lastActive=now();}
+    Boolean isAfk(UUID id) {
+        var session = sessions.get(id);
+        return session == null ? null : now() - session.lastActive >= afkMillis;
+    }
     private void sample(Player p){
         Session s=sessions.get(p.getUniqueId());if(s==null)return;
         long t=now(), delta=Math.max(0,t-s.last);

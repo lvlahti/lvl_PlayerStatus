@@ -111,6 +111,48 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
             default -> throw new IllegalArgumentException("Unknown period");
         };
     }
+
+    /** Read one panel view. The future completes on the SQLite worker. */
+    public CompletableFuture<String> finderPlayerStatusPanel(String request) {
+        try {
+            if (request == null || request.length() > 4096) throw new IllegalArgumentException("Invalid request");
+            var json = JsonParser.parseString(request).getAsJsonObject();
+            if ("capabilities".equals(json.get("action").getAsString())) {
+                var result = panelHeader();
+                result.add("metrics", gson.toJsonTree(Metrics.KEYS));
+                result.add("auditMetrics", gson.toJsonTree(auditMetrics));
+                return CompletableFuture.completedFuture(gson.toJson(result));
+            }
+            String period = json.get("period").getAsString();
+            Range dates = range(period);
+            return store.panelQuery(PanelQueries.request(json, dates.from(), dates.to(), disabled, auditMetrics))
+                    .thenApply(data -> {
+                        var result = panelHeader();
+                        result.addProperty("period", period);
+                        result.addProperty("from", dates.from().toString());
+                        result.addProperty("to", dates.to().toString());
+                        data.entrySet().forEach(entry -> result.add(entry.getKey(), entry.getValue()));
+                        return gson.toJson(result);
+                    });
+        } catch (RuntimeException error) {
+            return CompletableFuture.failedFuture(error);
+        }
+    }
+
+    /** Report the sampled AFK state on the server thread. */
+    public Boolean finderPlayerStatusAfk(UUID id) {
+        return Bukkit.isPrimaryThread() && activity != null ? activity.isAfk(id) : null;
+    }
+
+    private JsonObject panelHeader() {
+        var result = new JsonObject();
+        result.addProperty("protocol", 2);
+        result.addProperty("serverId", serverId);
+        result.addProperty("survivalOnly", survivalOnly);
+        result.add("disabledMetrics", gson.toJsonTree(disabled));
+        result.add("externalProviderMetrics", gson.toJsonTree(List.of("brew", "moneyearned", "moneyspent", "transactions", "maxbalance")));
+        return result;
+    }
     /**
      * Read-only bridge contract. Call from any thread, await ONLY off the server thread.
      * Request: {"player":"UUID or name","metric":"all","period":"all"}
