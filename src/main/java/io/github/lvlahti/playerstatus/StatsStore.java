@@ -49,13 +49,13 @@ final class StatsStore implements AutoCloseable {
         worker.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
         worker.scheduleWithFixedDelay(this::safeFlush, seconds, seconds, TimeUnit.SECONDS);
     }
-    private static boolean maximum(String metric) { return metric.equals("killstreak") || metric.equals("longest_session_ms"); }
-    private static long combine(Key k, long a, long b) { return maximum(k.metric()) ? Math.max(a,b) : a+b; }
+    private static boolean maximum(String metric) { return metric.startsWith("@") || Set.of("killstreak","longest_session_ms","survivalstreak","maxheight","maxdistance","longestflight").contains(metric); }
+    private static long combine(Key k, long a, long b) { return k.metric().equals("minheight")?Math.min(a,b):maximum(k.metric()) ? Math.max(a,b) : a+b; }
     void identify(UUID id, String name) {
         synchronized(lock) { if (!closed) names.put(id,new Identity(id,name,clock.millis())); }
     }
     void add(UUID id, String metric, long amount) {
-        if (amount <= 0) return;
+        if (amount <= 0 && !metric.equals("minheight") && !metric.equals("maxheight")) return;
         Key k = new Key(id, LocalDate.now(clock), metric);
         synchronized(lock) { if (!closed) pending.merge(k,amount,(a,b)->combine(k,a,b)); }
     }
@@ -72,14 +72,15 @@ final class StatsStore implements AutoCloseable {
             db.setAutoCommit(false);
             try (PreparedStatement p=db.prepareStatement("INSERT INTO players VALUES(?,?,?) ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,seen=excluded.seen WHERE excluded.seen>=players.seen");
                  PreparedStatement a=db.prepareStatement("INSERT INTO stats VALUES(?,?,?,?) ON CONFLICT(uuid,day,metric) DO UPDATE SET value=stats.value+excluded.value");
-                 PreparedStatement m=db.prepareStatement("INSERT INTO stats VALUES(?,?,?,?) ON CONFLICT(uuid,day,metric) DO UPDATE SET value=MAX(stats.value,excluded.value)")) {
+                 PreparedStatement m=db.prepareStatement("INSERT INTO stats VALUES(?,?,?,?) ON CONFLICT(uuid,day,metric) DO UPDATE SET value=MAX(stats.value,excluded.value)");
+                 PreparedStatement low=db.prepareStatement("INSERT INTO stats VALUES(?,?,?,?) ON CONFLICT(uuid,day,metric) DO UPDATE SET value=MIN(stats.value,excluded.value)")) {
                 for (Identity i:ids.values()) { p.setString(1,i.id().toString()); p.setString(2,i.name()); p.setLong(3,i.seen()); p.addBatch(); }
                 p.executeBatch();
                 for (var e:batch.entrySet()) {
-                    Key k=e.getKey(); PreparedStatement q=maximum(k.metric())?m:a;
+                    Key k=e.getKey(); PreparedStatement q=k.metric().equals("minheight")?low:maximum(k.metric())?m:a;
                     q.setString(1,k.player().toString()); q.setString(2,k.day().toString()); q.setString(3,k.metric()); q.setLong(4,e.getValue()); q.addBatch();
                 }
-                a.executeBatch(); m.executeBatch();
+                a.executeBatch(); m.executeBatch(); low.executeBatch();
                 try(PreparedStatement q=db.prepareStatement("INSERT INTO audit(uuid,time,metric,world,world_name,x,y,z,detail) VALUES(?,?,?,?,?,?,?,?,?)")){
                     for(Audit event:events){
                         q.setString(1,event.player().toString());q.setLong(2,event.time());q.setString(3,event.metric());
@@ -151,9 +152,13 @@ final class StatsStore implements AutoCloseable {
             try(ResultSet r=p.executeQuery()) { if(!r.next()) return null; id=r.getString(1); name=r.getString(2); }
         }
         Map<String,Long> values=new TreeMap<>();
-        try (PreparedStatement p=db.prepareStatement("SELECT metric,CASE WHEN metric IN ('killstreak','longest_session_ms') THEN MAX(value) ELSE SUM(value) END FROM stats WHERE uuid=? AND day BETWEEN ? AND ? GROUP BY metric")) {
+        try (PreparedStatement p=db.prepareStatement("SELECT metric,CASE WHEN metric='minheight' THEN MIN(value) WHEN metric IN ('killstreak','longest_session_ms','survivalstreak','maxheight','maxdistance','longestflight') THEN MAX(value) ELSE SUM(value) END FROM stats WHERE uuid=? AND day BETWEEN ? AND ? AND metric NOT LIKE '@%' GROUP BY metric")) {
             p.setString(1,id); p.setString(2,from.toString()); p.setString(3,to.toString());
             try(ResultSet r=p.executeQuery()) { while(r.next()) values.put(r.getString(1),r.getLong(2)); }
+        }
+        try(PreparedStatement p=db.prepareStatement("SELECT substr(metric,2,instr(metric,':')-2),COUNT(DISTINCT metric) FROM stats WHERE uuid=? AND day BETWEEN ? AND ? AND metric LIKE '@%' GROUP BY 1")){
+            p.setString(1,id);p.setString(2,from.toString());p.setString(3,to.toString());
+            try(ResultSet r=p.executeQuery()){while(r.next())values.put(r.getString(1),r.getLong(2));}
         }
         return new Snapshot(UUID.fromString(id),name,Collections.unmodifiableMap(values));
     }

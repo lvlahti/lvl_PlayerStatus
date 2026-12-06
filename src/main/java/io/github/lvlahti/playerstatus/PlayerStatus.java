@@ -12,6 +12,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class PlayerStatus extends JavaPlugin implements TabExecutor {
     private StatsStore store;
     private Activity activity;
+    private AdvancedActivity advanced;
     private String serverId;
     private Set<String> disabled;
     private boolean survivalOnly;
@@ -30,18 +31,24 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
         store.retentionDays(getConfig().getInt("audit.retention-days",30));
         activity=new Activity(this);
         getServer().getPluginManager().registerEvents(activity,this);
+        advanced=new AdvancedActivity(this);
+        getServer().getPluginManager().registerEvents(advanced,this);
+        getServer().getOnlinePlayers().forEach(advanced::start);
         var cmd=Objects.requireNonNull(getCommand("lvl_playerstatus"));
         cmd.setExecutor(this);cmd.setTabCompleter(this);
         getServer().getOnlinePlayers().forEach(p->activity.start(p,false));
         long ticks=Math.max(1,getConfig().getInt("sample-seconds",5))*20L;
-        getServer().getScheduler().runTaskTimer(this,activity::sampleAll,ticks,ticks);
+        getServer().getScheduler().runTaskTimer(this,()->{activity.sampleAll();advanced.sampleAll();},ticks,ticks);
     }
-    @Override public void onDisable(){if(activity!=null)activity.sampleAll();if(store!=null)store.close();}
+    @Override public void onDisable(){if(activity!=null)activity.sampleAll();if(advanced!=null)advanced.sampleAll();if(store!=null)store.close();}
     boolean eligible(Player p){return !survivalOnly||p.getGameMode()==GameMode.SURVIVAL;}
     void identify(Player p){store.identify(p.getUniqueId(),p.getName());}
     void add(UUID id,String metric,long n){
-        String base=metric.split(":",2)[0];
+        int separator=metric.indexOf(':');String base=separator<0?metric:metric.substring(0,separator);
         if(!disabled.contains(base))store.add(id,metric,n);
+    }
+    void unique(Player p,String metric,String identity){
+        if(eligible(p)&&!disabled.contains(metric))store.add(p.getUniqueId(),"@"+metric+":"+identity,1);
     }
     void count(Player p,String metric,String detail,long n){
         if(!eligible(p))return;
@@ -55,8 +62,11 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
         if(disabled.contains(metric))return;
         UUID id=p.getUniqueId();add(id,metric,1);
         if(detail!=null)add(id,metric+":"+Metrics.normalize(detail),1);
-        if(auditMetrics.contains(metric)&&loc.getWorld()!=null)
-            store.audit(new StatsStore.Audit(id,System.currentTimeMillis(),metric,loc.getWorld().getUID().toString(),loc.getWorld().getName(),loc.getBlockX(),loc.getBlockY(),loc.getBlockZ(),description));
+        auditOnly(p,metric,loc,description);
+    }
+    void auditOnly(Player p,String metric,Location loc,String description){
+        if(!disabled.contains(metric)&&auditMetrics.contains(metric)&&loc.getWorld()!=null)
+            store.audit(new StatsStore.Audit(p.getUniqueId(),System.currentTimeMillis(),metric,loc.getWorld().getUID().toString(),loc.getWorld().getName(),loc.getBlockX(),loc.getBlockY(),loc.getBlockZ(),description));
     }
     /** Recent location history, trusted bridge only; await off server thread. */
     public CompletableFuture<String> finderPlayerStatusAudit(String request){
@@ -100,7 +110,7 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
             String detail=q.has("detail")?Metrics.normalize(q.get("detail").getAsString()):null;
             if(!metric.equals("all")&&!Metrics.KEYS.contains(metric))throw new IllegalArgumentException("Unknown metric");
             if(detail!=null&&!detail.matches("[a-z0-9_.:-]{1,128}"))throw new IllegalArgumentException("Invalid detail");
-            if(detail!=null&&(metric.equals("all")||metric.equals("kd")))throw new IllegalArgumentException("Detail not supported");
+            if(detail!=null&&(metric.equals("all")||metric.equals("kd")||metric.equals("accuracy")))throw new IllegalArgumentException("Detail not supported");
             Range r=range(period);
             return store.query(player,r.from(),r.to()).thenApply(s->{
                 JsonObject out=new JsonObject();out.addProperty("protocol",1);out.addProperty("serverId",serverId);out.addProperty("period",period);
@@ -109,13 +119,14 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
                 out.addProperty("found",true);out.addProperty("uuid",s.uuid().toString());out.addProperty("name",s.name());
                 JsonObject values=new JsonObject();
                 if(metric.equals("all")){
-                    for(String key:Metrics.KEYS)if(!key.equals("kd"))values.addProperty(key,s.values().getOrDefault(key,0L));
+                    for(String key:Metrics.KEYS)if(!key.equals("kd")&&!key.equals("accuracy"))values.addProperty(key,s.values().getOrDefault(key,0L));
                     s.values().forEach(values::addProperty);
-                } else if(!metric.equals("kd")){
+                } else if(!metric.equals("kd")&&!metric.equals("accuracy")){
                     String key=detail==null?metric:metric+":"+detail;
                     values.addProperty(key,s.values().getOrDefault(key,0L));
                     if(detail==null)s.values().forEach((k,v)->{if(k.startsWith(metric+":"))values.addProperty(k,v);});
                 }
+                if(metric.equals("all")||metric.equals("accuracy"))values.addProperty("accuracy",100.0*s.values().getOrDefault("arrowhit",0L)/Math.max(1,s.values().getOrDefault("arrowshot",0L)));
                 if(metric.equals("all")||metric.equals("kd"))values.addProperty("kd",s.values().getOrDefault("kill",0L)/(double)Math.max(1,s.values().getOrDefault("death",0L)));
                 out.add("stats",values);return gson.toJson(out);
             });
