@@ -108,7 +108,7 @@ final class Activity implements Listener {
         if(entity instanceof Player victim){
             plugin.count(victim,"death",null,1);victim.getPersistentDataContainer().remove(streak);
             if(killer==null||killer.getUniqueId().equals(victim.getUniqueId())||!plugin.eligible(killer))return;
-            touch(killer);plugin.count(killer,"kill",null,1);
+            touch(killer);plugin.record(killer,"kill",victim.getLocation(),victim.getName(),null);
             var data=killer.getPersistentDataContainer();
             int n=data.getOrDefault(streak,PersistentDataType.INTEGER,0)+1;
             data.set(streak,PersistentDataType.INTEGER,n);plugin.count(killer,"killstreak",null,n);

@@ -134,6 +134,28 @@ final class PanelQueriesTest {
         }
     }
 
+    @Test
+    void deletesOneAuditTypeForSelectedPlayersOrEveryoneWithoutChangingKills() throws Exception {
+        UUID alex = UUID.randomUUID(), sam = UUID.randomUUID();
+        try (var store = store()) {
+            for (UUID id : Set.of(alex, sam)) {
+                store.identify(id, id.toString());
+                store.add(id, "kill", 1);
+                for (String type : Set.of("kill", "tntplace")) {
+                    store.audit(new StatsStore.Audit(id, NOW.toEpochMilli(), type, "world", "world", 0, 0, 0, ""));
+                }
+            }
+            assertThrows(IllegalArgumentException.class, () -> store.deleteAudit(Set.of(), true, ""));
+            assertEquals(1, store.deleteAudit(Set.of(alex.toString()), false, "kill").get().get("deleted").getAsInt());
+            assertEquals(1, store.deleteAudit(Set.of(), true, "kill").get().get("deleted").getAsInt());
+            for (UUID id : Set.of(alex, sam)) {
+                assertEquals(1, store.query(id.toString(), DATE, DATE).get().values().get("kill"));
+                assertEquals(1, store.queryAudit(id.toString(), "tntplace", 10, Long.MAX_VALUE).get().events().size());
+                assertTrue(store.queryAudit(id.toString(), "kill", 10, Long.MAX_VALUE).get().events().isEmpty());
+            }
+        }
+    }
+
     private StatsStore store() throws Exception {
         return new StatsStore(temp.resolve("stats.db"), 30, Logger.getAnonymousLogger(), Clock.fixed(NOW, ZoneOffset.UTC));
     }

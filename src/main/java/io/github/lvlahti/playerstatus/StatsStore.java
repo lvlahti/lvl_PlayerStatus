@@ -161,20 +161,28 @@ final class StatsStore implements AutoCloseable {
     }
 
     CompletableFuture<com.google.gson.JsonObject> cleanupAudit(Integer keepDays, Set<String> players) {
+        if (keepDays == null) return deleteAudit(players, false, "");
         return readOnWorker(() -> {
-            int deleted;
-            if (keepDays != null) {
-                deleted = pruneAudit(clock.millis(), keepDays);
-            } else {
-                if (players.isEmpty()) throw new IllegalArgumentException("Select at least one player");
-                try (var query = db.prepareStatement("DELETE FROM audit WHERE uuid IN (" + PanelQueries.placeholders(players) + ")")) {
-                    PanelQueries.bind(query, 1, players);
-                    deleted = query.executeUpdate();
-                }
-            }
             var result = new com.google.gson.JsonObject();
-            result.addProperty("deleted", deleted);
+            result.addProperty("deleted", pruneAudit(clock.millis(), keepDays));
             return result;
+        });
+    }
+
+    CompletableFuture<com.google.gson.JsonObject> deleteAudit(Set<String> players, boolean all, String metric) {
+        if (all ? !players.isEmpty() || metric.isEmpty() : players.isEmpty()) {
+            throw new IllegalArgumentException("Select players or one audit type for all players");
+        }
+        return readOnWorker(() -> {
+            String playerFilter = all ? "1=1" : "uuid IN (" + PanelQueries.placeholders(players) + ")";
+            String metricFilter = metric.isEmpty() ? "" : " AND metric=?";
+            try (var query = db.prepareStatement("DELETE FROM audit WHERE " + playerFilter + metricFilter)) {
+                if (!all) PanelQueries.bind(query, 1, players);
+                if (!metric.isEmpty()) query.setString(players.size() + 1, metric);
+                var result = new com.google.gson.JsonObject();
+                result.addProperty("deleted", query.executeUpdate());
+                return result;
+            }
         });
     }
 

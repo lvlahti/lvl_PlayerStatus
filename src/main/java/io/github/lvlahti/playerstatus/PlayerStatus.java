@@ -115,7 +115,7 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
     /** Read one panel view. The future completes on the SQLite worker. */
     public CompletableFuture<String> finderPlayerStatusPanel(String request) {
         try {
-            if (request == null || request.length() > 4096) throw new IllegalArgumentException("Invalid request");
+            if (request == null || request.length() > 8192) throw new IllegalArgumentException("Invalid request");
             var json = JsonParser.parseString(request).getAsJsonObject();
             String action = PanelQueries.string(json, "action", "", 16);
             if ("capabilities".equals(action)) {
@@ -124,12 +124,21 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
                 result.add("auditMetrics", gson.toJsonTree(auditMetrics));
                 result.addProperty("comparison", true);
                 result.addProperty("auditManagement", true);
+                result.addProperty("auditFilters", true);
+                result.addProperty("comparisonLimit", 40);
                 return CompletableFuture.completedFuture(gson.toJson(result));
             }
             var management = switch (action) {
                 case "audit-policy" -> store.auditPolicy(null, null);
                 case "audit-config" -> store.auditPolicy(PanelQueries.days(json, "intervalDays"), PanelQueries.days(json, "retentionDays"));
-                case "audit-delete" -> store.cleanupAudit(null, PanelQueries.players(json, false));
+                case "audit-delete" -> {
+                    String metric = PanelQueries.string(json, "metric", "", 32);
+                    boolean all = json.has("all") && json.get("all").isJsonPrimitive()
+                            && json.getAsJsonPrimitive("all").isBoolean() && json.get("all").getAsBoolean();
+                    if (!metric.isEmpty() && !Metrics.AUDIT.contains(metric)) throw new IllegalArgumentException("Invalid audit type");
+                    if (all && json.has("players")) throw new IllegalArgumentException("Choose all players or explicit UUIDs");
+                    yield store.deleteAudit(all ? Set.of() : PanelQueries.players(json, false), all, metric);
+                }
                 case "audit-prune" -> store.cleanupAudit(PanelQueries.days(json, "keepDays"), Set.of());
                 default -> null;
             };

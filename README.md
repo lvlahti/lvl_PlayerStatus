@@ -86,3 +86,7 @@ Bed and anchor explosions now have best-effort same-tick interaction correlation
 Bridge 1.12.0 sends one page of UUIDs to `compare` with the requested period and statistic keys. Named ore columns aggregate the corresponding Minecraft ore variants. Profiles without recorded data have no statistic values.
 
 Automatic cleanup checks the stored interval in days, independent of the number of recent days to keep. New databases take defaults from `audit.cleanup-interval-days` (1) and `audit.retention-days` (30). Subsequent edits in Finder are saved in SQLite and take precedence over those defaults. The last automatic cleanup time persists across restarts. `audit-prune` applies a one-time age cutoff. `audit-delete` deletes history only for explicit UUIDs. Both operate only on audit events. SQLite reuses freed pages, so the file may retain its previous size. Bridge exposes the audit actions only when `player-status-audit` is enabled.
+
+### Filtered history deletion
+
+PlayerStatus records a Player Kill audit event going forward when audit logging and the kill metric are enabled. The event records the killer's UUID and the victim's name. Historical kill totals cannot recreate those events. Finder can delete one event type by selected UUIDs or globally, or all event types for selected UUIDs. The separate kill counters and K/D ratio are preserved.

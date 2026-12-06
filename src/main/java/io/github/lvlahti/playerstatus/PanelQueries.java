@@ -123,7 +123,7 @@ final class PanelQueries {
     }
 
     static Comparison comparison(JsonObject input, LocalDate from, LocalDate to, Set<String> disabled) {
-        var metrics = new LinkedHashSet<>(strings(input, "metrics", 16));
+        var metrics = new LinkedHashSet<>(strings(input, "metrics", 40));
         for (String key : metrics) {
             if (key.startsWith("ore/") && ORES.contains(key.substring(4))) continue;
             if (!key.matches("[a-z0-9_]+(?::[a-z0-9_.:-]{1,64})?") || !Metrics.KEYS.contains(base(key))) {

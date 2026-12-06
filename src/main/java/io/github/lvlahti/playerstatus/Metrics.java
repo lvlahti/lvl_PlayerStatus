@@ -10,6 +10,6 @@ final class Metrics {
         "walk_cm","sprint_cm","crouch_cm","swim_cm","fly_cm","elytra_cm","boat_cm","ride_cm",
         "tntplace","tntprime","tntexplode","flintuse","fireignite","worldchange","dimensionchange","playtime_ms","active_ms","afk_ms","joins","worldentry","longest_session_ms","kd"
     )));
-    static final Set<String> AUDIT=Set.of("bedexplode","anchorexplode","lavaplace","waterplace","bucketfill","crystalplace","crystalexplode","explosiondamage","petkill","protectedattempt","chestopen","shulkeropen","enderchestopen","tntplace","tntprime","tntexplode","flintuse","fireignite","worldchange","dimensionchange");
+    static final Set<String> AUDIT=Set.of("kill","bedexplode","anchorexplode","lavaplace","waterplace","bucketfill","crystalplace","crystalexplode","explosiondamage","petkill","protectedattempt","chestopen","shulkeropen","enderchestopen","tntplace","tntprime","tntexplode","flintuse","fireignite","worldchange","dimensionchange");
     static String normalize(String s){return s.toLowerCase(Locale.ROOT);}
 }
