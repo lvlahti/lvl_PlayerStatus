@@ -48,4 +48,23 @@ class StatsStoreTest {
             assertEquals(3L,store.query("Alex",LocalDate.now(clock),LocalDate.now(clock)).get().values().get("tntplace").longValue());
         }
     }
+    @Test void distinctVisitsAndSignedExtremaSurviveFlushAndRestart() throws Exception {
+        UUID id=UUID.randomUUID();Clock clock=Clock.fixed(Instant.parse("2026-12-06T12:00:00Z"),ZoneOffset.UTC);
+        Path file=dir.resolve("exploration.db");LocalDate day=LocalDate.now(clock);
+        try(var store=new StatsStore(file,60,Logger.getAnonymousLogger(),clock)){
+            store.identify(id,"Alex");
+            store.add(id,"@chunkvisited:world:1:2",1);store.add(id,"@chunkvisited:world:1:2",1);
+            store.add(id,"@chunkvisited:world:2:2",1);
+            store.add(id,"maxheight",-15);store.add(id,"maxheight",-2);
+            store.add(id,"minheight",-15);store.add(id,"minheight",-32);
+            store.add(id,"maxbalance",300);store.add(id,"maxbalance",50);
+        }
+        try(var store=new StatsStore(file,60,Logger.getAnonymousLogger(),clock)){
+            store.add(id,"@chunkvisited:world:1:2",1);store.add(id,"maxheight",10);store.add(id,"minheight",-1);
+            var values=store.query("Alex",day,day).get(5,TimeUnit.SECONDS).values();
+            assertEquals(2L,values.get("chunkvisited").longValue());
+            assertEquals(10L,values.get("maxheight").longValue());assertEquals(-32L,values.get("minheight").longValue());
+            assertEquals(300L,values.get("maxbalance").longValue());assertFalse(values.keySet().stream().anyMatch(k->k.startsWith("@")));
+        }
+    }
 }

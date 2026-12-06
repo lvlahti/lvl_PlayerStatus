@@ -146,7 +146,8 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
                 if(metric.equals("all")||metric.equals("kd"))values.addProperty("kd",s.values().getOrDefault("kill",0L)/(double)Math.max(1,s.values().getOrDefault("death",0L)));
                 out.add("stats",values);
                 JsonArray external=new JsonArray();for(String key:List.of("brew","moneyearned","moneyspent","transactions","maxbalance"))external.add(key);
-                out.add("externalProviderMetrics",external);return gson.toJson(out);
+                out.add("externalProviderMetrics",external);
+                JsonArray excluded=new JsonArray();disabled.stream().sorted().forEach(excluded::add);out.add("disabledMetrics",excluded);return gson.toJson(out);
             });
         }catch(RuntimeException e){return CompletableFuture.failedFuture(e);}
     }
