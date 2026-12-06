@@ -1,0 +1,19 @@
+name: lvl_PlayerStatus
+version: 0.1.0-SNAPSHOT
+main: io.github.lvlahti.playerstatus.PlayerStatus
+api-version: '26.3'
+author: lvlahti
+description: Batched player activity statistics
+commands:
+  lvl_playerstatus:
+    description: Read player statistics
+    usage: /lvl_PlayerStatus <metric|all|help> [player] [detail] [period]
+    aliases: [playerstatus, lvlps]
+    permission: lvlplayerstatus.view
+permissions:
+  lvlplayerstatus.view:
+    default: true
+  lvlplayerstatus.others:
+    default: op
+  lvlplayerstatus.audit:
+    default: op
