@@ -84,6 +84,22 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
             });
         }catch(RuntimeException e){return CompletableFuture.failedFuture(e);}
     }
+    /** Trusted server plugin integration; call only for confirmed, deduplicated transactions.
+     * Amounts are integer minor units of a single configured currency (e.g. cents).
+     * No Vault balance polling or inference of transactions.
+     */
+    public void recordEconomyTransaction(UUID player,String name,long earned,long spent,long balance,boolean trade){
+        Objects.requireNonNull(player);Objects.requireNonNull(name);
+        if(earned<0||spent<0||balance<0)throw new IllegalArgumentException("Expected non-negative minor units");
+        store.identify(player,name);add(player,"moneyearned",earned);add(player,"moneyspent",spent);add(player,"maxbalance",balance);
+        if(trade)add(player,"transactions",1);
+    }
+    /** Trusted brewing integration; count finished potions only when brewer attribution is known. */
+    public void recordBrewing(UUID player,String name,String potion,long count){
+        Objects.requireNonNull(player);Objects.requireNonNull(name);Objects.requireNonNull(potion);
+        if(count<=0||!potion.matches("[a-z0-9_.:-]{1,128}"))throw new IllegalArgumentException("Invalid brew");
+        store.identify(player,name);add(player,"brew",count);add(player,"brew:"+potion,count);
+    }
     record Range(LocalDate from,LocalDate to){}
     private Range range(String period){
         LocalDate now=LocalDate.now(ZoneOffset.UTC);
@@ -128,7 +144,9 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
                 }
                 if(metric.equals("all")||metric.equals("accuracy"))values.addProperty("accuracy",100.0*s.values().getOrDefault("arrowhit",0L)/Math.max(1,s.values().getOrDefault("arrowshot",0L)));
                 if(metric.equals("all")||metric.equals("kd"))values.addProperty("kd",s.values().getOrDefault("kill",0L)/(double)Math.max(1,s.values().getOrDefault("death",0L)));
-                out.add("stats",values);return gson.toJson(out);
+                out.add("stats",values);
+                JsonArray external=new JsonArray();for(String key:List.of("brew","moneyearned","moneyspent","transactions","maxbalance"))external.add(key);
+                out.add("externalProviderMetrics",external);return gson.toJson(out);
             });
         }catch(RuntimeException e){return CompletableFuture.failedFuture(e);}
     }

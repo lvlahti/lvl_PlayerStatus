@@ -15,11 +15,35 @@ import org.bukkit.event.player.*;
 import org.bukkit.inventory.*;
 import org.bukkit.persistence.*;
 import io.papermc.paper.event.player.*;
+import com.destroystokyo.paper.event.player.PlayerElytraBoostEvent;
 
 final class AdvancedActivity implements Listener {
     private final PlayerStatus plugin;
     private final NamespacedKey arrowOwner, arrowHit, crystalAttacker;
     private final Map<UUID,Sample> samples=new HashMap<>();
+    private record Interaction(Player player,int tick){}
+    private final Map<Block,Interaction> explosiveClicks=new HashMap<>();
+    private void rememberExplosionClick(Player p,Block block){
+        int tick=Bukkit.getCurrentTick();
+        if(explosiveClicks.size()>=4096)explosiveClicks.clear();
+        explosiveClicks.put(block,new Interaction(p,tick));
+        if(block.getBlockData() instanceof org.bukkit.block.data.type.Bed bed){
+            BlockFace face=bed.getPart()==org.bukkit.block.data.type.Bed.Part.FOOT?bed.getFacing():bed.getFacing().getOppositeFace();
+            explosiveClicks.put(block.getRelative(face),new Interaction(p,tick));
+        }
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void blockExplosion(BlockExplodeEvent e){
+        Block b=e.getBlock();Material m=e.getExplodedBlockState().getType();
+        if(m!=Material.RESPAWN_ANCHOR&&!m.name().endsWith("_BED"))return;
+        Interaction i=explosiveClicks.remove(b);
+        if(i==null||i.tick()!=Bukkit.getCurrentTick())return;
+        Player p=i.player();
+        plugin.record(p,m==Material.RESPAWN_ANCHOR?"anchorexplode":"bedexplode",b.getLocation(),"same_tick_interaction",null);
+        if(plugin.eligible(p)){
+            count(p,"explosiondamage",m.name(),e.blockList().size());
+            plugin.auditOnly(p,"explosiondamage",b.getLocation(),"blocks="+e.blockList().size());
+        }
+    }
     private static final class Sample{
         String chunk="",biome="";LocalDate day;long last,flight;boolean gliding;int jump;
     }
@@ -38,7 +62,7 @@ final class AdvancedActivity implements Listener {
     void start(Player p){
         Sample s=new Sample();s.last=System.nanoTime();s.gliding=p.isGliding();s.jump=p.getStatistic(Statistic.JUMP);samples.put(p.getUniqueId(),s);sample(p);
     }
-    void sampleAll(){plugin.getServer().getOnlinePlayers().forEach(this::sample);}
+    void sampleAll(){explosiveClicks.clear();plugin.getServer().getOnlinePlayers().forEach(this::sample);}
     private void sample(Player p){
         Sample s=samples.get(p.getUniqueId());if(s==null)return;
         long now=System.nanoTime(),elapsed=Math.max(0,(now-s.last)/1_000_000L);s.last=now;
@@ -70,7 +94,7 @@ final class AdvancedActivity implements Listener {
         if(metric!=null)plugin.record(e.getPlayer(),metric,e.getBlock().getLocation(),e.getBucket().name(),null);
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void fill(PlayerBucketFillEvent e){
-        plugin.record(e.getPlayer(),"bucketfill",e.getBlock().getLocation(),e.getItemStack().getType().name(),e.getItemStack().getType().name());
+        plugin.record(e.getPlayer(),"bucketfill",e.getBlock().getLocation(),e.getItemStack()==null?"unknown":e.getItemStack().getType().name(),e.getItemStack()==null?"unknown":e.getItemStack().getType().name());
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void entityPlace(EntityPlaceEvent e){
         if(e.getPlayer()!=null&&e.getEntity() instanceof EnderCrystal)plugin.record(e.getPlayer(),"crystalplace",e.getEntity().getLocation(),"placed",null);
@@ -154,6 +178,7 @@ final class AdvancedActivity implements Listener {
         if(m==Material.LEVER)count(e.getPlayer(),"leveruse",null,1);
         if(m.name().endsWith("_BUTTON"))count(e.getPlayer(),"buttonpress",m.name(),1);
         if(m.name().endsWith("_BED"))count(e.getPlayer(),"beduse",m.name(),1);
+        if(m==Material.RESPAWN_ANCHOR||m.name().endsWith("_BED"))rememberExplosionClick(e.getPlayer(),b);
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void name(PlayerNameEntityEvent e){count(e.getPlayer(),"nametaguse",e.getEntity().getType().name(),1);}
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void projectile(ProjectileLaunchEvent e){

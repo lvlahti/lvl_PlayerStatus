@@ -49,7 +49,8 @@ final class StatsStore implements AutoCloseable {
         worker.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
         worker.scheduleWithFixedDelay(this::safeFlush, seconds, seconds, TimeUnit.SECONDS);
     }
-    private static boolean maximum(String metric) { return metric.startsWith("@") || Set.of("killstreak","longest_session_ms","survivalstreak","maxheight","maxdistance","longestflight").contains(metric); }
+    private static final Set<String> MAX_METRICS=Set.of("killstreak","longest_session_ms","survivalstreak","maxheight","maxdistance","longestflight","maxbalance");
+    private static boolean maximum(String metric) { return metric.startsWith("@") || MAX_METRICS.contains(metric); }
     private static long combine(Key k, long a, long b) { return k.metric().equals("minheight")?Math.min(a,b):maximum(k.metric()) ? Math.max(a,b) : a+b; }
     void identify(UUID id, String name) {
         synchronized(lock) { if (!closed) names.put(id,new Identity(id,name,clock.millis())); }
@@ -152,7 +153,7 @@ final class StatsStore implements AutoCloseable {
             try(ResultSet r=p.executeQuery()) { if(!r.next()) return null; id=r.getString(1); name=r.getString(2); }
         }
         Map<String,Long> values=new TreeMap<>();
-        try (PreparedStatement p=db.prepareStatement("SELECT metric,CASE WHEN metric='minheight' THEN MIN(value) WHEN metric IN ('killstreak','longest_session_ms','survivalstreak','maxheight','maxdistance','longestflight') THEN MAX(value) ELSE SUM(value) END FROM stats WHERE uuid=? AND day BETWEEN ? AND ? AND metric NOT LIKE '@%' GROUP BY metric")) {
+        try (PreparedStatement p=db.prepareStatement("SELECT metric,CASE WHEN metric='minheight' THEN MIN(value) WHEN metric IN ('killstreak','longest_session_ms','survivalstreak','maxheight','maxdistance','longestflight','maxbalance') THEN MAX(value) ELSE SUM(value) END FROM stats WHERE uuid=? AND day BETWEEN ? AND ? AND metric NOT LIKE '@%' GROUP BY metric")) {
             p.setString(1,id); p.setString(2,from.toString()); p.setString(3,to.toString());
             try(ResultSet r=p.executeQuery()) { while(r.next()) values.put(r.getString(1),r.getLong(2)); }
         }
