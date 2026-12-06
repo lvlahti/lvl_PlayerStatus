@@ -15,16 +15,19 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
     private String serverId;
     private Set<String> disabled;
     private boolean survivalOnly;
+    private Set<String> auditMetrics;
     private final Gson gson=new Gson();
     @Override public void onEnable(){
         saveDefaultConfig();
         serverId=getConfig().getString("server-id","local");
         disabled=Set.copyOf(getConfig().getStringList("disabled-metrics").stream().map(Metrics::normalize).toList());
         survivalOnly=getConfig().getBoolean("survival-only",true);
+        auditMetrics=getConfig().getBoolean("audit.enabled",true)?Metrics.AUDIT:Set.of();
         try {
             java.nio.file.Files.createDirectories(getDataFolder().toPath());
             store=new StatsStore(getDataFolder().toPath().resolve("stats.db"),Math.max(1,getConfig().getInt("flush-seconds",10)),getLogger(),Clock.systemUTC());
         } catch(Exception e) {getLogger().log(java.util.logging.Level.SEVERE,"Unable to initialize stats database",e);getServer().getPluginManager().disablePlugin(this);return;}
+        store.retentionDays(getConfig().getInt("audit.retention-days",30));
         activity=new Activity(this);
         getServer().getPluginManager().registerEvents(activity,this);
         var cmd=Objects.requireNonNull(getCommand("lvl_playerstatus"));
@@ -44,6 +47,32 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
         if(!eligible(p))return;
         add(p.getUniqueId(),metric,n);
         if(detail!=null)add(p.getUniqueId(),metric+":"+Metrics.normalize(detail),n);
+    }
+    void record(Player p,String metric,Location loc,String description,String detail){
+        if(!eligible(p))return;travel(p,metric,loc,description,detail);
+    }
+    void travel(Player p,String metric,Location loc,String description,String detail){
+        if(disabled.contains(metric))return;
+        UUID id=p.getUniqueId();add(id,metric,1);
+        if(detail!=null)add(id,metric+":"+Metrics.normalize(detail),1);
+        if(auditMetrics.contains(metric)&&loc.getWorld()!=null)
+            store.audit(new StatsStore.Audit(id,System.currentTimeMillis(),metric,loc.getWorld().getUID().toString(),loc.getWorld().getName(),loc.getBlockX(),loc.getBlockY(),loc.getBlockZ(),description));
+    }
+    /** Recent location history, trusted bridge only; await off server thread. */
+    public CompletableFuture<String> finderPlayerStatusAudit(String request){
+        try{
+            if(request==null||request.length()>4096)throw new IllegalArgumentException("Invalid request");
+            var q=JsonParser.parseString(request).getAsJsonObject();
+            String player=q.get("player").getAsString(),metric=Metrics.normalize(q.get("metric").getAsString());
+            if(player.isBlank()||player.length()>64||!Metrics.AUDIT.contains(metric))throw new IllegalArgumentException("Invalid audit request");
+            int limit=q.has("limit")?Math.max(1,Math.min(100,q.get("limit").getAsInt())):20;
+            long before=q.has("before")?q.get("before").getAsLong():Long.MAX_VALUE;
+            return store.queryAudit(player,metric,limit,before).thenApply(page->{
+                var out=new JsonObject();out.addProperty("protocol",1);out.addProperty("serverId",serverId);out.addProperty("found",page!=null);
+                if(page!=null){out.addProperty("name",page.name());out.addProperty("uuid",page.uuid().toString());out.add("events",gson.toJsonTree(page.events()));}
+                return gson.toJson(out);
+            });
+        }catch(RuntimeException e){return CompletableFuture.failedFuture(e);}
     }
     record Range(LocalDate from,LocalDate to){}
     private Range range(String period){
@@ -95,9 +124,29 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
     @Override public boolean onCommand(CommandSender sender,Command cmd,String label,String[] args){
         if(args.length==0||args[0].equalsIgnoreCase("help")){
             sender.sendMessage("/lvl_PlayerStatus <metric|all> [player] [detail] [all|today|week|month]");
+            sender.sendMessage("/lvlps history <player> <metric> [limit] (audit permission)");
             sender.sendMessage("Metrics: "+String.join(", ",Metrics.KEYS));return true;
         }
         String metric=Metrics.normalize(args[0]);
+        if(metric.equals("history")){
+            if(!sender.hasPermission("lvlplayerstatus.audit")){sender.sendMessage("No permission.");return true;}
+            if(args.length<3||args.length>4){sender.sendMessage("/lvlps history <player> <metric> [limit]");return true;}
+            JsonObject request=new JsonObject();request.addProperty("player",args[1]);request.addProperty("metric",args[2]);
+            try{if(args.length==4)request.addProperty("limit",Integer.parseInt(args[3]));}catch(NumberFormatException e){sender.sendMessage("Invalid limit.");return true;}
+            finderPlayerStatusAudit(request.toString()).whenComplete((json,error)->{
+                if(!isEnabled())return;
+                getServer().getScheduler().runTask(this,()->{
+                    if(error!=null){sender.sendMessage("Audit unavailable.");return;}
+                    var reply=JsonParser.parseString(json).getAsJsonObject();
+                    if(!reply.get("found").getAsBoolean()){sender.sendMessage("Player not found.");return;}
+                    sender.sendMessage("History: "+reply.get("name").getAsString());
+                    for(var row:reply.getAsJsonArray("events")){
+                        var e=row.getAsJsonObject();
+                        sender.sendMessage(Instant.ofEpochMilli(e.get("time").getAsLong())+" "+e.get("worldName").getAsString()+" "+e.get("x").getAsInt()+","+e.get("y").getAsInt()+","+e.get("z").getAsInt()+" "+e.get("detail").getAsString());
+                    }
+                });
+            });return true;
+        }
         if(!metric.equals("all")&&!Metrics.KEYS.contains(metric)){sender.sendMessage("Unknown metric. Use /lvl_PlayerStatus help");return true;}
         String player=args.length>1?args[1]:sender instanceof Player p?p.getUniqueId().toString():null;
         if(player==null){sender.sendMessage("Specify a player name or UUID.");return true;}
@@ -129,8 +178,9 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
     }
     @Override public List<String> onTabComplete(CommandSender sender,Command cmd,String alias,String[] args){
         List<String> candidates=new ArrayList<>();
-        if(args.length==1){candidates.addAll(Metrics.KEYS);candidates.add("all");candidates.add("help");}
+        if(args.length==1){candidates.addAll(Metrics.KEYS);candidates.add("all");candidates.add("help");if(sender.hasPermission("lvlplayerstatus.audit"))candidates.add("history");}
         else if(args.length==2){if(sender.hasPermission("lvlplayerstatus.others"))getServer().getOnlinePlayers().forEach(p->candidates.add(p.getName()));else if(sender instanceof Player p)candidates.add(p.getName());}
+        else if(args.length==3&&args[0].equalsIgnoreCase("history")){if(sender.hasPermission("lvlplayerstatus.audit"))candidates.addAll(Metrics.AUDIT);}
         else if(args.length==3||args.length==4)candidates.addAll(List.of("all","today","week","month"));
         String prefix=Metrics.normalize(args[args.length-1]);return candidates.stream().filter(s->Metrics.normalize(s).startsWith(prefix)).sorted().toList();
     }

@@ -78,9 +78,19 @@ final class Activity implements Listener {
     }
     @EventHandler(priority=EventPriority.MONITOR) public void join(PlayerJoinEvent e){start(e.getPlayer(),true);}
     @EventHandler(priority=EventPriority.MONITOR) public void quit(PlayerQuitEvent e){sample(e.getPlayer());sessions.remove(e.getPlayer().getUniqueId());}
-    @EventHandler(priority=EventPriority.MONITOR) public void world(PlayerChangedWorldEvent e){sample(e.getPlayer());worldEntry(e.getPlayer());}
+    @EventHandler(priority=EventPriority.MONITOR) public void world(PlayerChangedWorldEvent e){Player p=e.getPlayer();sample(p);worldEntry(p);
+        String route=Metrics.normalize(e.getFrom().getEnvironment().name()+"_to_"+p.getWorld().getEnvironment().name());
+        plugin.travel(p,"worldchange",p.getLocation(),e.getFrom().getName()+" -> "+p.getWorld().getName(),route);
+        if(e.getFrom().getEnvironment()!=p.getWorld().getEnvironment())
+            plugin.travel(p,"dimensionchange",p.getLocation(),e.getFrom().getName()+" -> "+p.getWorld().getName(),route);
+    }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void mode(PlayerGameModeChangeEvent e){sample(e.getPlayer());}
-    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void interact(PlayerInteractEvent e){touch(e.getPlayer());}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void interact(PlayerInteractEvent e){
+        touch(e.getPlayer());
+        if(e.getAction()!=Action.RIGHT_CLICK_BLOCK||e.getMaterial()!=Material.FLINT_AND_STEEL||e.getClickedBlock()==null||e.useItemInHand()==Event.Result.DENY)return;
+        Block b=e.getClickedBlock();
+        plugin.record(e.getPlayer(),"flintuse",b.getLocation(),b.getType().name(),b.getType().name());
+    }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void entityInteract(PlayerInteractEntityEvent e){touch(e.getPlayer());}
 
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
@@ -134,6 +144,7 @@ final class Activity implements Listener {
     }
     private void placed(Player p,Block b){
         Material m=b.getType();plugin.count(p,"blockplace",m.name(),1);
+        if(m==Material.TNT)plugin.record(p,"tntplace",b.getLocation(),"placed",null);
         if(sapling(m)){
             mark(b,plugin.eligible(p)?"s:"+p.getUniqueId():"x");
             plugin.count(p,"saplingplant",m.name(),1);
@@ -192,7 +203,24 @@ final class Activity implements Listener {
         if(owner!=null){plugin.add(owner,"treegrown",1);plugin.add(owner,"treegrown:"+Metrics.normalize(e.getSpecies().name()),1);}
     }
     private void clearDestroyed(List<Block> blocks){for(Block b:blocks)if(ore(b.getType())||sapling(b.getType())||fruit(b.getType()))mark(b,null);}
-    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void explode(EntityExplodeEvent e){clearDestroyed(e.blockList());}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void explode(EntityExplodeEvent e){
+        clearDestroyed(e.blockList());
+        if(e.getEntity() instanceof TNTPrimed t && t.getSource() instanceof Player p)
+            plugin.record(p,"tntexplode",e.getLocation(),"blocks="+e.blockList().size(),null);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void prime(TNTPrimeEvent e){
+        Entity source=e.getPrimingEntity();Player player=null;
+        if(source instanceof Player p)player=p;
+        else if(source instanceof Projectile arrow && arrow.getShooter() instanceof Player p)player=p;
+        else if(source instanceof TNTPrimed t && t.getSource() instanceof Player p)player=p;
+        if(player!=null)plugin.record(player,"tntprime",e.getBlock().getLocation(),e.getCause().name(),e.getCause().name());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void ignite(BlockIgniteEvent e){
+        if(e.getCause()==BlockIgniteEvent.IgniteCause.FLINT_AND_STEEL && e.getIgnitingEntity() instanceof Player p)
+            plugin.record(p,"fireignite",e.getBlock().getLocation(),"flint_and_steel",null);
+    }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void explode(BlockExplodeEvent e){clearDestroyed(e.blockList());}
     private void move(List<Block> blocks,BlockFace direction){
         Map<Block,String> destinations=new HashMap<>();

@@ -15,3 +15,5 @@ permissions:
     default: true
   lvlplayerstatus.others:
     default: op
+  lvlplayerstatus.audit:
+    default: op

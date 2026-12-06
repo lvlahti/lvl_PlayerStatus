@@ -7,3 +7,8 @@ pvp-repeat-seconds: 300
 survival-only: true
 disabled-metrics: []
 # Example: [blockbreak, blockplace]
+
+# Location history is separate from lifetime counters; only operators may read in-game.
+audit:
+  enabled: true
+  retention-days: 30

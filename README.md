@@ -61,3 +61,9 @@ Omit detail to get total and breakdown, use metric all for every counter. Unknow
 ## Status
 
 Initial implementation; CI compiles and runs the database persistence test. Live server compatibility, performance and event semantics require verification before production deployment.
+
+## Activity audit (schema v2)
+
+New lifetime/daily counters: tntplace, tntprime, tntexplode, flintuse, fireignite, worldchange, dimensionchange. TNT prime/explode are credited only when the server exposes an attributable player source; redstone/dispenser/unowned chain explosions are not assigned to a nearby player or guessed owner. Flintuse is a permitted right-click-on-block interaction, not proof of ignition; fireignite counts confirmed fire ignition by a player. Dimensionchange compares Bukkit world environments (NORMAL, NETHER, THE_END, CUSTOM), whereas worldchange counts actual cross-world moves, including same-environment worlds, not joins. Travel counters include all game modes; other new counters respect survival-only.
+
+`/lvlps history Alex flintuse 20` shows recent UTC timestamp, world and XYZ. Other audit metrics work identically. Requires lvlplayerstatus.audit (OP default). Audit retention defaults to 30 days; counters persist independently. Audit rows are batched alongside counters and capped at 20,000 pending entries; overload may drop location records, not counters. Audit can be disabled independently. The trusted bridge may call `finderPlayerStatusAudit(String)` returning CompletableFuture<String>, with request {"player":"Alex","metric":"tntprime","limit":20,"before":1893456000000}; before is an exclusive Unix-ms cutoff, max 100 results (same-ms boundary may skip rows). Response contains found, uuid, name, serverId, protocol and events. Do not expose location history to ordinary users. No endpoint added to Finder yet.

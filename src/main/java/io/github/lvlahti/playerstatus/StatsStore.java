@@ -12,6 +12,13 @@ final class StatsStore implements AutoCloseable {
     record Key(UUID player, LocalDate day, String metric) {}
     record Identity(UUID id, String name, long seen) {}
     record Snapshot(UUID uuid, String name, Map<String, Long> values) {}
+    record Audit(UUID player,long time,String metric,String world,String worldName,int x,int y,int z,String detail) {}
+    private List<Audit> audit = new ArrayList<>();
+    private long droppedAudit;
+    private long lastPruneDay=Long.MIN_VALUE;
+    private int retentionDays=30;
+    void retentionDays(int days){retentionDays=Math.max(1,days);}
+    void audit(Audit entry){ synchronized(lock){if(closed)return;if(audit.size()>=20000){droppedAudit++;return;}audit.add(entry);} }
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
     private final Semaphore queries = new Semaphore(32);
     private final Object lock = new Object();
@@ -33,7 +40,10 @@ final class StatsStore implements AutoCloseable {
             s.execute("CREATE TABLE IF NOT EXISTS players(uuid TEXT PRIMARY KEY,name TEXT NOT NULL,seen INTEGER NOT NULL)");
             s.execute("CREATE INDEX IF NOT EXISTS player_names ON players(name COLLATE NOCASE,seen)");
             s.execute("CREATE TABLE IF NOT EXISTS stats(uuid TEXT NOT NULL,day TEXT NOT NULL,metric TEXT NOT NULL,value INTEGER NOT NULL,PRIMARY KEY(uuid,day,metric)) WITHOUT ROWID");
-            s.execute("PRAGMA user_version=1");
+            s.execute("CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,uuid TEXT NOT NULL,time INTEGER NOT NULL,metric TEXT NOT NULL,world TEXT NOT NULL,world_name TEXT NOT NULL,x INTEGER NOT NULL,y INTEGER NOT NULL,z INTEGER NOT NULL,detail TEXT NOT NULL)");
+            s.execute("CREATE INDEX IF NOT EXISTS audit_player_metric ON audit(uuid,metric,time DESC,id DESC)");
+            s.execute("CREATE INDEX IF NOT EXISTS audit_time ON audit(time)");
+            s.execute("PRAGMA user_version=2");
         }
         worker.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         worker.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
@@ -53,9 +63,11 @@ final class StatsStore implements AutoCloseable {
         try { flush(); } catch (SQLException e) { log.warning("Stats flush failed; retaining batch: "+e.getMessage()); }
     }
     private void flush() throws SQLException {
-        Map<Key,Long> batch; Map<UUID,Identity> ids;
-        synchronized(lock) { batch=pending; pending=new HashMap<>(); ids=names; names=new HashMap<>(); }
-        if (batch.isEmpty() && ids.isEmpty()) return;
+        Map<Key,Long> batch; Map<UUID,Identity> ids; List<Audit> events; long lost;
+        synchronized(lock) { batch=pending; pending=new HashMap<>(); ids=names; names=new HashMap<>(); events=audit; audit=new ArrayList<>(); lost=droppedAudit; droppedAudit=0; }
+        if(lost>0)log.warning("Audit buffer full; dropped "+lost+" location records (counters retained)");
+        long day=LocalDate.now(clock).toEpochDay(); boolean prune=day!=lastPruneDay;
+        if (batch.isEmpty() && ids.isEmpty() && events.isEmpty() && !prune) return;
         try {
             db.setAutoCommit(false);
             try (PreparedStatement p=db.prepareStatement("INSERT INTO players VALUES(?,?,?) ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,seen=excluded.seen WHERE excluded.seen>=players.seen");
@@ -67,11 +79,24 @@ final class StatsStore implements AutoCloseable {
                     Key k=e.getKey(); PreparedStatement q=maximum(k.metric())?m:a;
                     q.setString(1,k.player().toString()); q.setString(2,k.day().toString()); q.setString(3,k.metric()); q.setLong(4,e.getValue()); q.addBatch();
                 }
-                a.executeBatch(); m.executeBatch(); db.commit();
+                a.executeBatch(); m.executeBatch();
+                try(PreparedStatement q=db.prepareStatement("INSERT INTO audit(uuid,time,metric,world,world_name,x,y,z,detail) VALUES(?,?,?,?,?,?,?,?,?)")){
+                    for(Audit event:events){
+                        q.setString(1,event.player().toString());q.setLong(2,event.time());q.setString(3,event.metric());
+                        q.setString(4,event.world());q.setString(5,event.worldName());q.setInt(6,event.x());q.setInt(7,event.y());q.setInt(8,event.z());q.setString(9,event.detail());q.addBatch();
+                    }
+                    q.executeBatch();
+                }
+                if(prune)try(PreparedStatement q=db.prepareStatement("DELETE FROM audit WHERE time<?")){
+                    q.setLong(1,clock.millis()-retentionDays*86400000L);q.executeUpdate();
+                }
+                db.commit(); if(prune)lastPruneDay=day;
             }
         } catch(SQLException e) {
             try { db.rollback(); } catch(SQLException rollback) { e.addSuppressed(rollback); }
             synchronized(lock) {
+                int room=Math.max(0,20000-audit.size());int keep=Math.min(room,events.size());
+                audit.addAll(0,events.subList(0,keep));droppedAudit+=events.size()-keep;
                 batch.forEach((k,v)->pending.merge(k,v,(a,b)->combine(k,a,b)));
                 ids.forEach((k,v)->names.merge(k,v,(a,b)->a.seen()>=b.seen()?a:b));
             }
@@ -93,6 +118,30 @@ final class StatsStore implements AutoCloseable {
         } catch(RejectedExecutionException e) { queries.release(); future.completeExceptionally(e); }
         return future;
     }
+    record AuditPage(UUID uuid,String name,List<Audit> events){}
+    CompletableFuture<AuditPage> queryAudit(String player,String metric,int limit,long before){
+        if(!queries.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Stats query queue full"));
+        var result=new CompletableFuture<AuditPage>();
+        try{
+            synchronized(lock){
+                if(closed)throw new RejectedExecutionException("Closed");
+                worker.execute(()->{
+                    try{
+                        flush();
+                        var identity=read(player,LocalDate.of(1970,1,1),LocalDate.of(1970,1,1));
+                        if(identity==null){result.complete(null);return;}
+                        List<Audit> rows=new ArrayList<>();
+                        try(var q=db.prepareStatement("SELECT time,metric,world,world_name,x,y,z,detail FROM audit WHERE uuid=? AND metric=? AND time<? AND time>=? ORDER BY time DESC,id DESC LIMIT ?")){
+                            q.setString(1,identity.uuid().toString());q.setString(2,metric);q.setLong(3,before);q.setLong(4,clock.millis()-retentionDays*86400000L);q.setInt(5,limit);
+                            try(var rs=q.executeQuery()){while(rs.next())rows.add(new Audit(identity.uuid(),rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getInt(5),rs.getInt(6),rs.getInt(7),rs.getString(8)));}
+                        }
+                        result.complete(new AuditPage(identity.uuid(),identity.name(),List.copyOf(rows)));
+                    }catch(Exception e){result.completeExceptionally(e);}finally{queries.release();}
+                });
+            }
+        }catch(RejectedExecutionException e){queries.release();result.completeExceptionally(e);}
+        return result;
+    }
     private Snapshot read(String player, LocalDate from, LocalDate to) throws SQLException {
         boolean uuid;
         try { UUID.fromString(player); uuid=true; } catch(IllegalArgumentException e) { uuid=false; }
@@ -111,7 +160,7 @@ final class StatsStore implements AutoCloseable {
     @Override public void close() {
         synchronized(lock) {
             if(closed) return; closed=true;
-            worker.execute(()->{safeFlush(); synchronized(lock){if(!pending.isEmpty()||!names.isEmpty())log.severe("Unpersisted stats remain at shutdown");} try{db.close();}catch(SQLException e){log.warning(e.toString());}});
+            worker.execute(()->{safeFlush(); synchronized(lock){if(!pending.isEmpty()||!names.isEmpty()||!audit.isEmpty())log.severe("Unpersisted stats remain at shutdown");} try{db.close();}catch(SQLException e){log.warning(e.toString());}});
             worker.shutdown();
         }
         try { if(!worker.awaitTermination(15,TimeUnit.SECONDS)) log.severe("Stats writer still draining after shutdown timeout"); }
