@@ -170,7 +170,7 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
                 int shown=0;
                 for(var e:entries){
                     if(metric.equals("all")&&e.getKey().contains(":"))continue;
-                    if(shown++>=40){sender.sendMessage("More details: query individual metric and detail.");break;}
+                    if(shown++>=(metric.equals("all")?Metrics.KEYS.size():40)){sender.sendMessage("More details: query individual metric and detail.");break;}
                     sender.sendMessage(e.getKey()+": "+e.getValue().getAsString());
                 }
             });

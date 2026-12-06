@@ -29,4 +29,23 @@ class StatsStoreTest {
             assertNull(store.query("missing",day,day).get());
         }
     }
+    @Test void auditPersistsAndFiltersSeparatelyFromCounters() throws Exception {
+        UUID id=UUID.randomUUID();Clock clock=Clock.fixed(Instant.parse("2026-12-06T12:00:00Z"),ZoneOffset.UTC);
+        Path file=dir.resolve("audit.db");
+        try(var store=new StatsStore(file,60,Logger.getAnonymousLogger(),clock)){
+            store.identify(id,"Alex");
+            store.add(id,"tntplace",3);
+            store.audit(new StatsStore.Audit(id,clock.millis()-1000,"tntplace","world-id","world",1,64,-2,"placed"));
+            store.audit(new StatsStore.Audit(id,clock.millis()-31*86400000L,"tntplace","world-id","world",9,64,9,"old"));
+            store.audit(new StatsStore.Audit(id,clock.millis()-500,"flintuse","world-id","world",2,65,3,"STONE"));
+        }
+        try(var store=new StatsStore(file,60,Logger.getAnonymousLogger(),clock)){
+            var page=store.queryAudit("Alex","tntplace",20,Long.MAX_VALUE).get(5,TimeUnit.SECONDS);
+            assertEquals(1,page.events().size());
+            assertEquals(-2,page.events().getFirst().z());
+            assertTrue(store.queryAudit("Alex","tntplace",20,clock.millis()-1000).get().events().isEmpty());
+            assertEquals(1,store.queryAudit("Alex","flintuse",20,Long.MAX_VALUE).get().events().size());
+            assertEquals(3L,store.query("Alex",LocalDate.now(clock),LocalDate.now(clock)).get().values().get("tntplace").longValue());
+        }
+    }
 }
