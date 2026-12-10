@@ -156,6 +156,28 @@ final class PanelQueriesTest {
         }
     }
 
+    @Test
+    void mapAuditFiltersWorldViewportLastDayAndEventType() throws Exception {
+        UUID player = UUID.randomUUID();
+        String world = UUID.randomUUID().toString();
+        try (var store = store()) {
+            store.identify(player, "Alex");
+            store.audit(new StatsStore.Audit(player, NOW.toEpochMilli(), "tntplace", world, "world", -3, 60, 8, "wanted"));
+            store.audit(new StatsStore.Audit(player, NOW.toEpochMilli(), "tntplace", world, "world", 45, 60, 8, "far"));
+            store.audit(new StatsStore.Audit(player, NOW.toEpochMilli(), "kill", world, "world", -3, 60, 8, "other type"));
+            store.audit(new StatsStore.Audit(player, NOW.minusSeconds(86_401).toEpochMilli(), "tntplace",
+                    world, "world", -3, 60, 8, "old"));
+            var input = JsonParser.parseString("""
+                    {"world":"%s","minX":-10,"maxX":10,"minZ":0,"maxZ":10,"metric":"tntplace"}
+                    """.formatted(world)).getAsJsonObject();
+            var result = store.mapAudit(PanelQueries.mapAudit(input, Metrics.AUDIT)).get().getAsJsonArray("events");
+            assertEquals(1, result.size());
+            var event = result.get(0).getAsJsonObject();
+            assertEquals("wanted", event.get("detail").getAsString());
+            assertEquals("Alex", event.get("player").getAsString());
+        }
+    }
+
     private StatsStore store() throws Exception {
         return new StatsStore(temp.resolve("stats.db"), 30, Logger.getAnonymousLogger(), Clock.fixed(NOW, ZoneOffset.UTC));
     }

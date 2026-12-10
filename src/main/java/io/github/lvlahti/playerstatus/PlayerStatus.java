@@ -125,8 +125,12 @@ public final class PlayerStatus extends JavaPlugin implements TabExecutor {
                 result.addProperty("comparison", true);
                 result.addProperty("auditManagement", true);
                 result.addProperty("auditFilters", true);
+                result.addProperty("mapAudit", !auditMetrics.isEmpty());
                 result.addProperty("comparisonLimit", 40);
                 return CompletableFuture.completedFuture(gson.toJson(result));
+            }
+            if (action.equals("audit-map")) {
+                return store.mapAudit(PanelQueries.mapAudit(json, auditMetrics)).thenApply(this::panelPayload);
             }
             var management = switch (action) {
                 case "audit-policy" -> store.auditPolicy(null, null);

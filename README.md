@@ -90,3 +90,8 @@ Automatic cleanup checks the stored interval in days, independent of the number 
 ### Filtered history deletion
 
 PlayerStatus records a Player Kill audit event going forward when audit logging and the kill metric are enabled. The event records the killer's UUID and the victim's name. Historical kill totals cannot recreate those events. Finder can delete one event type by selected UUIDs or globally, or all event types for selected UUIDs. The separate kill counters and K/D ratio are preserved.
+
+
+### Operator Map events
+
+Bridge 1.17.0 can request up to 240 audit entries for the current map rectangle and world over the last 24 hours, optionally filtered to a single audit metric. The audit permission also controls this view.

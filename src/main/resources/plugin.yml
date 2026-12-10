@@ -1,5 +1,5 @@
 name: lvl_PlayerStatus
-version: 0.1.0-finder.3
+version: 0.1.0-finder.4
 main: io.github.lvlahti.playerstatus.PlayerStatus
 api-version: '26.3'
 author: lvlahti

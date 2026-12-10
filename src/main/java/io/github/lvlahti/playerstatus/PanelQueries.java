@@ -87,6 +87,70 @@ final class PanelQueries {
         for (String value : values) statement.setString(start++, value);
     }
 
+    static MapAudit mapAudit(JsonObject input, Set<String> auditMetrics) {
+        String world = UUID.fromString(string(input, "world", "", 36)).toString();
+        int minX = mapCoordinate(input, "minX"), maxX = mapCoordinate(input, "maxX");
+        int minZ = mapCoordinate(input, "minZ"), maxZ = mapCoordinate(input, "maxZ");
+        String metric = string(input, "metric", "", 32);
+        if (minX > maxX || minZ > maxZ || !metric.isEmpty() && !auditMetrics.contains(metric)) {
+            throw new IllegalArgumentException("Invalid map audit filter");
+        }
+        return new MapAudit(world, minX, maxX, minZ, maxZ, metric.isEmpty() ? auditMetrics : Set.of(metric));
+    }
+
+    private static int mapCoordinate(JsonObject input, String name) {
+        long value = longValue(input, name, Long.MIN_VALUE);
+        if (Math.abs(value) > 29_999_984 || value == Long.MIN_VALUE) {
+            throw new IllegalArgumentException("Invalid map coordinate");
+        }
+        return (int) value;
+    }
+
+    record MapAudit(String world, int minX, int maxX, int minZ, int maxZ, Set<String> metrics) {
+        JsonObject read(Connection db, long now) throws SQLException {
+            var result = new JsonObject();
+            var events = new JsonArray();
+            result.add("events", events);
+            if (metrics.isEmpty()) return result;
+            String sql = """
+                    SELECT a.id,a.time,a.metric,a.world_name,a.x,a.y,a.z,substr(a.detail,1,160),coalesce(p.name,a.uuid)
+                    FROM audit a LEFT JOIN players p ON a.uuid=p.uuid
+                    WHERE a.world=? AND a.time>=? AND a.x BETWEEN ? AND ? AND a.z BETWEEN ? AND ?
+                    AND a.metric IN (%s) ORDER BY a.time DESC,a.id DESC LIMIT 241
+                    """.formatted(placeholders(metrics));
+            try (var query = db.prepareStatement(sql)) {
+                query.setString(1, world);
+                query.setLong(2, now - 86_400_000L);
+                query.setInt(3, minX);
+                query.setInt(4, maxX);
+                query.setInt(5, minZ);
+                query.setInt(6, maxZ);
+                bind(query, 7, metrics);
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) {
+                        if (events.size() == 240) {
+                            result.addProperty("more", true);
+                            break;
+                        }
+                        var row = new JsonObject();
+                        row.addProperty("id", rows.getLong(1));
+                        row.addProperty("time", rows.getLong(2));
+                        row.addProperty("metric", rows.getString(3));
+                        row.addProperty("world", world);
+                        row.addProperty("worldName", rows.getString(4));
+                        row.addProperty("x", rows.getInt(5));
+                        row.addProperty("y", rows.getInt(6));
+                        row.addProperty("z", rows.getInt(7));
+                        row.addProperty("detail", rows.getString(8));
+                        row.addProperty("player", rows.getString(9));
+                        events.add(row);
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
     private static final Set<String> ORES = Set.of("diamond", "iron", "gold", "copper", "emerald",
             "coal", "redstone", "lapis", "nether_quartz", "ancient_debris");
 

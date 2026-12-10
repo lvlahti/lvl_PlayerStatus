@@ -49,6 +49,7 @@ final class StatsStore implements AutoCloseable {
             s.execute("CREATE INDEX IF NOT EXISTS audit_player_metric ON audit(uuid,metric,time DESC,id DESC)");
             s.execute("CREATE INDEX IF NOT EXISTS audit_player_time ON audit(uuid,time DESC,id DESC)");
             s.execute("CREATE INDEX IF NOT EXISTS audit_time ON audit(time)");
+            s.execute("CREATE INDEX IF NOT EXISTS audit_world_time ON audit(world,time DESC,id DESC)");
             s.execute("CREATE TABLE IF NOT EXISTS audit_policy(id INTEGER PRIMARY KEY CHECK(id=1),interval_days INTEGER NOT NULL,retention_days INTEGER NOT NULL,last_cleanup INTEGER NOT NULL)");
             s.execute("PRAGMA user_version=3");
         }
@@ -134,6 +135,10 @@ final class StatsStore implements AutoCloseable {
     }
 
     CompletableFuture<com.google.gson.JsonObject> panelQuery(PanelQueries.Request request) {
+        return readOnWorker(() -> request.read(db, clock.millis()));
+    }
+
+    CompletableFuture<com.google.gson.JsonObject> mapAudit(PanelQueries.MapAudit request) {
         return readOnWorker(() -> request.read(db, clock.millis()));
     }
 
